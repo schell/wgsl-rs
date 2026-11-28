@@ -2638,36 +2638,25 @@ pub enum Expr {
         elem_type: Box<Type>,
         len: Box<Expr>,
     },
-    /// Access to a generic linkage variable via `get!(VAR)` / `get!(VAR, T)`,
-    /// `get_mut!(VAR)` / `get_mut!(VAR, T)`, or `load!(VAR)` / `load!(VAR, T)`.
+    /// Access to a resource-pack field via `get!(pack.field)`,
+    /// `get_mut!(pack.field)`, or `load!(pack.field)` (with an optional
+    /// leading `&`).
     ///
-    /// The one-argument form (`get!(VAR)`) has `type_arg = None` and is used
-    /// for concrete linkage variables. The two-argument form (`get!(VAR, T)`)
-    /// has `type_arg = Some(T)` and is used for generic linkage variables.
-    ///
-    /// In WGSL output, this emits just the identifier. The type argument is
-    /// only used for constraint collection during builder generation.
+    /// In WGSL output, this emits just the mangled `packlower__field`
+    /// global: pack bindings are values, not pointers. Kind rules (handle
+    /// types, uniform mutability, storage access modes, atomics, runtime
+    /// arrays) are checked against the pack's fields by
+    /// `resource::BodyLowerer`.
     LinkageAccess {
         /// Whether this is `get!`, `get_mut!`, or `load!`.
         kind: LinkageKind,
-        /// The variable name (e.g., `FRAME`, `BINS`), or the field name
-        /// when the target is a pack field borrow.
+        /// The field name of the target (e.g. `field` of `pack.field`).
         ident: syn::Ident,
-        /// The `&pack.field` target: the pack parameter ident and the
-        /// field ident. `None` for bare-identifier targets (module
-        /// statics). Lowering resolves the pack and field against the
-        /// module's pack registry.
+        /// The target: the pack parameter ident and the field ident.
+        /// Lowering resolves the pack and field against the module's
+        /// resource-pack registry. Bare identifiers (the removed
+        /// module-static form) are rejected by `load_validation`.
         pack_field: Option<(syn::Ident, syn::Ident)>,
-        /// The type argument for generic access (e.g., `Vec4<T>`, `f32`).
-        /// Stored as a boxed `syn::Type` rather than a `parse::Type` because
-        /// the type argument is a Rust-side type expression used for code
-        /// generation (the `instantiate` function's `where` clause), not a
-        /// WGSL type. This allows arbitrary Rust type expressions like
-        /// `Vec4<T>` where `T` is a type parameter. Boxed to keep the
-        /// variant from dwarfing the rest of the enum (clippy's
-        /// `large_enum_variant`).
-        /// `None` for the one-argument form.
-        type_arg: Option<Box<syn::Type>>,
     },
 }
 
@@ -3341,11 +3330,9 @@ impl Expr {
                     }
                     .fail()
                 };
-                // `get!`/`get_mut!`/`load!` accept two forms:
-                //   - `get!(IDENT)` for concrete module variables
-                //   - `get!(IDENT, T)` for generic module variables
-                // Both are preserved as `Expr::LinkageAccess` so the type
-                // argument can be collected for constraint checking during
+                // `get!`/`get_mut!`/`load!` accept exactly one target
+                // shape: a resource-pack parameter's field. Kind rules are
+                // validated against the pack's fields during lowering;
                 // builder generation. In WGSL output, only the identifier
                 // is emitted.
                 let noop_macros = ["load", "get_mut", "get"];
@@ -3355,14 +3342,14 @@ impl Expr {
                         struct GetArgs {
                             ident: Ident,
                             pack_field: Option<(Ident, Ident)>,
-                            type_arg: Option<Box<syn::Type>>,
                         }
                         impl syn::parse::Parse for GetArgs {
                             fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
-                                // Targets are a bare identifier (a module
-                                // static), `pack.field`, or `&pack.field`:
-                                // a resource-pack parameter's field, with or
-                                // without the borrow ampersand.
+                                // The only target shape is a resource-pack
+                                // parameter's field, `pack.field` or
+                                // `&pack.field`. The `, T` generic form is
+                                // rejected outright: pack fields hold
+                                // concrete types at their declaration.
                                 if input.peek(syn::Token![&]) {
                                     let _: syn::Token![&] = input.parse()?;
                                 }
@@ -3374,53 +3361,37 @@ impl Expr {
                                 } else {
                                     (first, None)
                                 };
-                                let type_arg = if input.peek(syn::Token![,]) {
-                                    let _: syn::Token![,] = input.parse()?;
-                                    Some(Box::new(input.parse()?))
-                                } else {
-                                    None
-                                };
-                                Ok(GetArgs {
-                                    ident,
-                                    pack_field,
-                                    type_arg,
-                                })
+                                if input.peek(syn::Token![,]) {
+                                    return Err(syn::Error::new(
+                                        input.span(),
+                                        "resource-pack fields hold concrete types at their \
+                                         declaration; the `, T` form of get!/get_mut!/load! was \
+                                         removed",
+                                    ));
+                                }
+                                Ok(GetArgs { ident, pack_field })
                             }
                         }
-                        let GetArgs {
-                            ident,
-                            pack_field,
-                            type_arg,
-                        } = syn::parse2(mac.tokens.clone()).map_err(|e| {
-                            UnsupportedSnafu {
-                                span: mac.path.span(),
-                                note: format!(
-                                    "{macro_ident_str}! expects a variable identifier or \
-                                     `pack.field` (optionally followed by `, T`), got: {e}"
-                                ),
-                            }
-                            .build()
-                        })?;
+                        let GetArgs { ident, pack_field } = syn::parse2(mac.tokens.clone())
+                            .map_err(|error| {
+                                UnsupportedSnafu {
+                                    span: mac.path.span(),
+                                    note: format!(
+                                        "{macro_ident_str}! expects a pack field target: \
+                                         `pack.field` or `&pack.field`, got: {error}"
+                                    ),
+                                }
+                                .build()
+                            })?;
                         let kind = match macro_ident_str.as_str() {
                             "get_mut" => LinkageKind::GetMut,
                             "load" => LinkageKind::Load,
                             _ => LinkageKind::Get,
                         };
-                        // Store the type argument as a `syn::Type` rather than
-                        // converting to `parse::Type`. The type arg is a
-                        // Rust-side expression (e.g. `Vec4<T>`, `f32`) used
-                        // for code generation in the `instantiate` function's
-                        // `where` clause. Converting through `Type::parse`
-                        // would reject type params inside built-in generics
-                        // like `Vec4<T>` (since WGSL vectors require a
-                        // concrete scalar), and would also apply positional
-                        // renames (e.g. `T` → `frag_main_0`) that should
-                        // only happen on the WGSL/IR side.
                         Self::LinkageAccess {
                             kind,
                             ident,
                             pack_field,
-                            type_arg,
                         }
                     } else {
                         return trigger_unsupported();

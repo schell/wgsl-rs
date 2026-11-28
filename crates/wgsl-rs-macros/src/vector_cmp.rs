@@ -513,15 +513,10 @@ impl Symbols {
                     .map(|(_, ty)| ty.clone()),
                 _ => None,
             },
-            Expr::LinkageAccess {
-                ident, type_arg, ..
-            } => {
-                // The one-argument form (`get!(VAR)`) resolves against the
-                // module's linkage declarations; the two-argument generic
-                // form keeps a Rust-side type expression and fails open.
-                if type_arg.is_some() {
-                    return None;
-                }
+            Expr::LinkageAccess { ident, .. } => {
+                // A pack field access resolves against the module's
+                // mangled pack globals (pack lowering rewrites accesses
+                // before this pass runs; bare identifiers were rejected).
                 self.linkage.get(&ident.to_string()).cloned()
             }
             Expr::TypePath { ty, member, .. } => {

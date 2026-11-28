@@ -1,6 +1,6 @@
 error: Parsing error: 'Encountered unsupported Rust syntax:
-       resource-pack fields hold concrete types at their declaration; the `, T` form of get!/get_mut!/load! exists only for generic module statics.'
-  --> tests/ui/fail/load_concrete_two_arg.rs:16:20
+       load! expects a pack field target: `pack.field` or `&pack.field`, got: resource-pack fields hold concrete types at their declaration; the `, T` form of get!/get_mut!/load! was removed.'
+  --> tests/ui/fail/load_concrete_two_arg.rs:16:9
    |
 16 |         load!(pack.u_time, f32)
-   |                    ^^^^^^
+   |         ^^^^

@@ -68,15 +68,17 @@ impl<const FILTERABLE: bool> Wgsl for Sampler<FILTERABLE> {
 }
 
 impl<const FILTERABLE: bool> Sampler<FILTERABLE> {
-    /// Creates a new sampler with the given group and binding indices.
+    /// Creates a new sampler with default CPU-side state (Nearest filtering,
+    /// ClampToEdge addressing).
     ///
-    /// When calling this without an expected type, write
-    /// `Sampler::<true>::new(...)` or annotate the binding as `Sampler`.
-    /// Rust does not use the default const parameter to infer an otherwise
-    /// Creates a new sampler with default CPU-side state.
-    pub fn new() -> Self {
+    /// When calling `Sampler::new` in a context where `FILTERABLE` is
+    /// ambiguous, write `Sampler::<true>::new()` or annotate the field as
+    /// `Sampler`: Rust does not use a const parameter's default to infer an
+    /// otherwise unconstrained call. `FILTERABLE` only affects the generated
+    /// host-side wgpu layout entry; it does not change CPU sampling.
+    pub const fn new() -> Self {
         Self {
-            data: RwLock::new(SamplerState::default()),
+            data: RwLock::new(SamplerState::new()),
         }
     }
 
@@ -221,6 +223,7 @@ impl<T: WgslTextureScalar, const FILTERABLE: bool> Texture1D<T, FILTERABLE> {
 }
 
 impl<T: WgslTextureScalar + Default + Copy, const FILTERABLE: bool> Texture1D<T, FILTERABLE> {
+    /// Creates a zero-filled 1D texture of the given width.
     pub fn new(width: u32) -> Self {
         Self {
             data: RwLock::new(TextureData1D::new(width)),
@@ -457,6 +460,7 @@ impl<T: WgslTextureScalar, const FILTERABLE: bool> Texture2D<T, FILTERABLE> {
 }
 
 impl<T: WgslTextureScalar + Default + Copy, const FILTERABLE: bool> Texture2D<T, FILTERABLE> {
+    /// Creates a zero-filled texture of the given dimensions.
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             data: RwLock::new(TextureData2D::new(width, height)),
@@ -949,6 +953,7 @@ impl<T: WgslTextureScalar, const FILTERABLE: bool> Texture2DArray<T, FILTERABLE>
 }
 
 impl<T: WgslTextureScalar + Default + Copy, const FILTERABLE: bool> Texture2DArray<T, FILTERABLE> {
+    /// Creates a zero-filled texture array of the given dimensions.
     pub fn new(width: u32, height: u32, layers: u32) -> Self {
         Self {
             data: RwLock::new(TextureData2DArray::new(width, height, layers)),
@@ -1535,6 +1540,7 @@ impl<T: WgslTextureScalar, const FILTERABLE: bool> Wgsl for Texture3D<T, FILTERA
 }
 
 impl<T: WgslTextureScalar + Default + Copy, const FILTERABLE: bool> Texture3D<T, FILTERABLE> {
+    /// Creates a zero-filled volumetric texture of the given dimensions.
     pub fn new(width: u32, height: u32, depth: u32) -> Self {
         Self {
             data: RwLock::new(TextureData3D::new(width, height, depth)),
@@ -1887,6 +1893,7 @@ impl<T: WgslTextureScalar, const FILTERABLE: bool> TextureCube<T, FILTERABLE> {
 }
 
 impl<T: WgslTextureScalar + Default + Copy, const FILTERABLE: bool> TextureCube<T, FILTERABLE> {
+    /// Creates a zero-filled cube texture of the given face size.
     pub fn new(size: u32) -> Self {
         Self {
             data: RwLock::new(TextureDataCube::new(size)),
@@ -2119,6 +2126,8 @@ impl<T: WgslTextureScalar, const FILTERABLE: bool> TextureCubeArray<T, FILTERABL
 impl<T: WgslTextureScalar + Default + Copy, const FILTERABLE: bool>
     TextureCubeArray<T, FILTERABLE>
 {
+    /// Creates a zero-filled cube texture array of the given face size and
+    /// layer count.
     pub fn new(size: u32, layers: u32) -> Self {
         Self {
             data: RwLock::new(TextureDataCubeArray::new(size, layers)),
@@ -2513,6 +2522,7 @@ impl<T: WgslTextureScalar, const FILTERABLE: bool> TextureMultisampled2D<T, FILT
 impl<T: WgslTextureScalar + Default + Copy, const FILTERABLE: bool>
     TextureMultisampled2D<T, FILTERABLE>
 {
+    /// Creates a zero-filled multisampled texture of the given dimensions.
     pub fn new(width: u32, height: u32, sample_count: u32) -> Self {
         Self {
             data: RwLock::new(TextureDataMultisampled2D::new(width, height, sample_count)),

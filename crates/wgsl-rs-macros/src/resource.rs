@@ -1543,7 +1543,6 @@ impl crate::parse_visitor::ParseVisitorMut for BodyLowerer<'_> {
         if let parse::Expr::LinkageAccess {
             kind,
             pack_field: Some((pack_param, field)),
-            type_arg,
             ..
         } = expr
         {
@@ -1594,13 +1593,6 @@ impl crate::parse_visitor::ParseVisitorMut for BodyLowerer<'_> {
                     }
                 }
                 ResourceKind::Workgroup => {}
-            }
-            if type_arg.is_some() {
-                return Err(parse::Error::unsupported(
-                    field.span(),
-                    "resource-pack fields hold concrete types at their declaration; the `, T` \
-                     form of get!/get_mut!/load! exists only for generic module statics",
-                ));
             }
             if matches!(kind, parse::LinkageKind::Load) {
                 match &resource.ty {

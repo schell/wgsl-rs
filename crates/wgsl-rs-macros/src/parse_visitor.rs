@@ -117,11 +117,6 @@ pub(crate) fn walk_item<V: ParseVisitorMut + ?Sized>(
         Item::Impl(i) => v.visit_impl(i),
         Item::Struct(s) => v.visit_struct(s),
         Item::Const(c) => v.visit_const(c),
-        Item::Uniform(u) => v.visit_type(&mut u.ty),
-        Item::Storage(s) => v.visit_type(&mut s.ty),
-        Item::Workgroup(w) => v.visit_type(&mut w.ty),
-        Item::Sampler(s) => v.visit_type(&mut s.ty),
-        Item::Texture(t) => v.visit_type(&mut t.ty),
         // Items without traversable bodies.
         Item::Mod(_)
         | Item::Use(_)
@@ -359,8 +354,8 @@ pub(crate) fn walk_expr<V: ParseVisitorMut + ?Sized>(v: &mut V, e: &mut Expr) ->
             v.visit_expr(len)?;
         }
         Expr::LinkageAccess { .. } => {
-            // The type_arg is a syn::Type, not a parse::Type — no
-            // visitor transformation needed.
+            // Access macros resolve against pack fields during lowering;
+            // no visitor transformation needed.
         }
         Expr::Lit(_) | Expr::Ident(_) | Expr::TypePath { .. } => {}
     }

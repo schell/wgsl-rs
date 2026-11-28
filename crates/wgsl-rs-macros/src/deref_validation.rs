@@ -1,11 +1,11 @@
 //! Compile-time validation of deref expressions (wgsl-rs#153).
 //!
-//! Module variables are value references in WGSL, not pointers. A `*` in
-//! front of a linkage accessor (`*get!(VAR)`) is a Rust-side guard
-//! artifact and is elided at IR conversion — see `ir_convert`. A deref of
-//! a *local*, however, is only valid WGSL when the local holds a real
-//! pointer (`let p = &x`, `ptr!`). Dereferencing a local that holds a
-//! module variable *value* — `let u = get!(U); *u` — compiles on the CPU
+//! Pack bindings are value references in WGSL, not pointers. A `*` in
+//! front of an access macro (`*get!(pack.field)`) is a Rust-side guard
+//! artifact and is elided at lowering — see `resource::BodyLowerer`. A
+//! deref of a *local*, however, is only valid WGSL when the local holds a
+//! real pointer (`let p = &x`, `ptr!`). Dereferencing a local that holds a
+//! pack field *value* — `let u = get!(pack.u); *u` — compiles on the CPU
 //! (the guard derefs to `T`) but renders `*u` in WGSL, which wgpu rejects
 //! with "the operand of the `*` operator must be a pointer". Those derefs
 //! are compile errors here, with a note pointing at `load!`.
@@ -100,9 +100,9 @@ impl ParseVisitorMut for DerefVisitor {
             return Err(Error::unsupported(
                 ident.span(),
                 format!(
-                    "'*{ident}' dereferences a local that holds a module variable value. In WGSL, \
-                     module variables are values, not pointers — bind the value with load! (let \
-                     {ident} = load!({var});) or deref the accessor directly (*get!({var}))"
+                    "'*{ident}' dereferences a local that holds a pack field value. In WGSL, pack \
+                     bindings are values, not pointers — bind the value with load! (let {ident} = \
+                     load!(pack.{var});) or deref the accessor directly (*get!(pack.{var}))"
                 ),
             ));
         }

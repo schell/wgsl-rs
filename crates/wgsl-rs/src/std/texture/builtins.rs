@@ -24,9 +24,34 @@ pub struct TextureData1D<T> {
     pub mips: std::vec::Vec<std::vec::Vec<[T; 4]>>,
 }
 
+/// Debug-only sanity check for eager texture dimensions: every dimension
+/// must be non-zero (zero-sized eager construction has no meaning) and the
+/// element count of the largest mip must stay within
+/// [`MAX_CPU_TEXTURE_ELEMENTS`]. Turns absurd-size OOM aborts into targeted
+/// panics on debug builds instead.
+fn debug_assert_dimensions(name: &str, dims: &[u32]) {
+    for (axis, d) in dims.iter().enumerate() {
+        debug_assert!(
+            *d > 0,
+            "{name}: dimension {axis} is zero; eager construction requires non-zero dimensions"
+        );
+    }
+    let element_count = dims.iter().map(|d| *d as u64).product::<u64>();
+    debug_assert!(
+        element_count <= MAX_CPU_TEXTURE_ELEMENTS,
+        "{name}: dimensions {dims:?} exceed the CPU-side texture allocation bound"
+    );
+}
+
+/// Upper bound on the elements eagerly allocated for one CPU-side texture
+/// mip (16 MiB of texels): guards absurd dimension arguments in debug
+/// builds without restricting realistic texture sizes.
+const MAX_CPU_TEXTURE_ELEMENTS: u64 = 16 * 1024 * 1024;
+
 impl<T: Default + Copy> TextureData1D<T> {
     /// Create a new 1D texture with the given width.
     pub fn new(width: u32) -> Self {
+        debug_assert_dimensions("TextureData1D", &[width]);
         let pixels: std::vec::Vec<[T; 4]> = (0..width)
             .map(|_| std::array::from_fn(|_| T::default()))
             .collect();
@@ -73,6 +98,7 @@ pub struct TextureData2D<T> {
 impl<T: Default + Clone> TextureData2D<T> {
     /// Create a new 2D texture with the given dimensions.
     pub fn new(width: u32, height: u32) -> Self {
+        debug_assert_dimensions("TextureData2D", &[width, height]);
         let pixels: std::vec::Vec<std::vec::Vec<[T; 4]>> = (0..height)
             .map(|_| {
                 (0..width)
@@ -194,6 +220,7 @@ pub struct TextureData2DArray<T> {
 impl<T: Default + Copy> TextureData2DArray<T> {
     /// Create a new 2D array texture.
     pub fn new(width: u32, height: u32, layers: u32) -> Self {
+        debug_assert_dimensions("TextureData2DArray", &[width, height, layers]);
         Self {
             layers: (0..layers)
                 .map(|_| TextureData2D::new(width, height))
@@ -232,6 +259,7 @@ pub struct TextureData3D<T> {
 impl<T: Default + Copy> TextureData3D<T> {
     /// Create a new 3D texture with the given dimensions.
     pub fn new(width: u32, height: u32, depth: u32) -> Self {
+        debug_assert_dimensions("TextureData3D", &[width, height, depth]);
         let volume: std::vec::Vec<std::vec::Vec<std::vec::Vec<[T; 4]>>> = (0..depth)
             .map(|_| {
                 (0..height)
@@ -303,6 +331,7 @@ pub struct TextureDataCube<T> {
 impl<T: Default + Copy> TextureDataCube<T> {
     /// Create a new cube texture with the given face size.
     pub fn new(size: u32) -> Self {
+        debug_assert_dimensions("TextureDataCube", &[size]);
         Self {
             faces: std::array::from_fn(|_| TextureData2D::new(size, size)),
         }
@@ -331,6 +360,7 @@ pub struct TextureDataCubeArray<T> {
 impl<T: Default + Copy> TextureDataCubeArray<T> {
     /// Create a new cube array texture.
     pub fn new(size: u32, layers: u32) -> Self {
+        debug_assert_dimensions("TextureDataCubeArray", &[size, layers]);
         Self {
             cubes: (0..layers).map(|_| TextureDataCube::new(size)).collect(),
         }
@@ -373,6 +403,7 @@ pub struct TextureDataMultisampled2D<T> {
 impl<T: Default + Clone> TextureDataMultisampled2D<T> {
     /// Create a new multisampled 2D texture.
     pub fn new(width: u32, height: u32, sample_count: u32) -> Self {
+        debug_assert_dimensions("TextureDataMultisampled2D", &[width, height, sample_count]);
         let samples: std::vec::Vec<std::vec::Vec<std::vec::Vec<[T; 4]>>> = (0..height)
             .map(|_| {
                 (0..width)
@@ -423,6 +454,7 @@ pub struct TextureDataDepth2D {
 impl TextureDataDepth2D {
     /// Create a new 2D depth texture.
     pub fn new(width: u32, height: u32) -> Self {
+        debug_assert_dimensions("TextureDataDepth2D", &[width, height]);
         let row = vec![0.0f32; width as usize];
         let pixels = vec![row; height as usize];
         Self { mips: vec![pixels] }
@@ -465,6 +497,7 @@ pub struct TextureDataDepth2DArray {
 impl TextureDataDepth2DArray {
     /// Create a new 2D depth array texture.
     pub fn new(width: u32, height: u32, layers: u32) -> Self {
+        debug_assert_dimensions("TextureDataDepth2DArray", &[width, height, layers]);
         Self {
             layers: (0..layers)
                 .map(|_| TextureDataDepth2D::new(width, height))
@@ -501,6 +534,7 @@ pub struct TextureDataDepthCube {
 impl TextureDataDepthCube {
     /// Create a new cube depth texture.
     pub fn new(size: u32) -> Self {
+        debug_assert_dimensions("TextureDataDepthCube", &[size]);
         Self {
             faces: std::array::from_fn(|_| TextureDataDepth2D::new(size, size)),
         }
@@ -527,6 +561,7 @@ pub struct TextureDataDepthCubeArray {
 impl TextureDataDepthCubeArray {
     /// Create a new cube array depth texture.
     pub fn new(size: u32, layers: u32) -> Self {
+        debug_assert_dimensions("TextureDataDepthCubeArray", &[size, layers]);
         Self {
             cubes: (0..layers)
                 .map(|_| TextureDataDepthCube::new(size))
@@ -569,6 +604,10 @@ pub struct TextureDataDepthMultisampled2D {
 impl TextureDataDepthMultisampled2D {
     /// Create a new multisampled 2D depth texture.
     pub fn new(width: u32, height: u32, sample_count: u32) -> Self {
+        debug_assert_dimensions(
+            "TextureDataDepthMultisampled2D",
+            &[width, height, sample_count],
+        );
         let samples_per_pixel = vec![0.0f32; sample_count as usize];
         let row = vec![samples_per_pixel; width as usize];
         let pixels = vec![row; height as usize];
@@ -636,6 +675,15 @@ pub struct SamplerState {
 
 impl Default for SamplerState {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SamplerState {
+    /// Create a new sampler state with default values (Nearest filtering,
+    /// ClampToEdge addressing). Const so `Sampler::new()` stays callable in
+    /// const contexts.
+    pub const fn new() -> Self {
         Self {
             mag_filter: FilterMode::Nearest,
             min_filter: FilterMode::Nearest,
@@ -646,13 +694,6 @@ impl Default for SamplerState {
             lod_min_clamp: 0.0,
             lod_max_clamp: 1000.0,
         }
-    }
-}
-
-impl SamplerState {
-    /// Create a new sampler state with default values.
-    pub fn new() -> Self {
-        Self::default()
     }
 
     /// Create a sampler state with linear filtering.
@@ -732,12 +773,21 @@ impl CompareFunction {
     }
 }
 
-impl Default for SamplerComparisonState {
-    fn default() -> Self {
+impl SamplerComparisonState {
+    /// Create a new comparison sampler state with default values (Nearest
+    /// filtering, ClampToEdge addressing, `LessEqual` comparison). Const so
+    /// `SamplerComparison::new()` stays callable in const contexts.
+    pub const fn new() -> Self {
         Self {
-            sampler: SamplerState::default(),
+            sampler: SamplerState::new(),
             compare: CompareFunction::LessEqual,
         }
+    }
+}
+
+impl Default for SamplerComparisonState {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

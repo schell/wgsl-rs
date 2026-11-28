@@ -302,15 +302,6 @@ impl Symbols {
                 Item::Const(c) => {
                     consts.insert(c.ident.to_string(), c.ty.clone());
                 }
-                Item::Uniform(u) => {
-                    linkage.insert(u.name.to_string(), u.ty.clone());
-                }
-                Item::Storage(st) => {
-                    linkage.insert(st.name.to_string(), st.ty.clone());
-                }
-                Item::Workgroup(wg) => {
-                    linkage.insert(wg.name.to_string(), wg.ty.clone());
-                }
                 // Pack fields lower to mangled globals before this pass
                 // runs, so comparisons on pack-derived values look up the
                 // mangled resource name here.
@@ -522,15 +513,10 @@ impl Symbols {
                     .map(|(_, ty)| ty.clone()),
                 _ => None,
             },
-            Expr::LinkageAccess {
-                ident, type_arg, ..
-            } => {
-                // The one-argument form (`get!(VAR)`) resolves against the
-                // module's linkage declarations; the two-argument generic
-                // form keeps a Rust-side type expression and fails open.
-                if type_arg.is_some() {
-                    return None;
-                }
+            Expr::LinkageAccess { ident, .. } => {
+                // A pack field access resolves against the module's
+                // mangled pack globals (pack lowering rewrites accesses
+                // before this pass runs; bare identifiers were rejected).
                 self.linkage.get(&ident.to_string()).cloned()
             }
             Expr::TypePath { ty, member, .. } => {

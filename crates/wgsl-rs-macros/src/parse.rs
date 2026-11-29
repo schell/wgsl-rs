@@ -167,6 +167,12 @@ pub struct ParseContext {
     /// that `render::write_type`'s `Type::Phantom` arm is truly
     /// unreachable in practice.
     allow_phantom: bool,
+    /// Trait names declared in the enclosing module, used to keep the
+    /// trait-path method-turbofish rejection (`Trait::method::<T>()`)
+    /// while admitting method-segment turbofish on concrete types
+    /// (`Type::method::<T>()`, which instantiates a generic method).
+    /// Empty for contexts not parsing a module item.
+    trait_names: HashSet<String>,
 }
 
 impl ParseContext {
@@ -181,6 +187,7 @@ impl ParseContext {
             const_param_renames: HashMap::new(),
             resource_packs: HashMap::new(),
             allow_phantom: false,
+            trait_names: HashSet::new(),
         }
     }
 
@@ -198,6 +205,7 @@ impl ParseContext {
             const_param_renames: HashMap::new(),
             resource_packs: HashMap::new(),
             allow_phantom: false,
+            trait_names: HashSet::new(),
         }
     }
 
@@ -226,6 +234,7 @@ impl ParseContext {
             const_param_renames: HashMap::new(),
             resource_packs: HashMap::new(),
             allow_phantom: false,
+            trait_names: HashSet::new(),
         }
     }
 
@@ -278,6 +287,16 @@ impl ParseContext {
         I: IntoIterator<Item = (String, Vec<PackParamKind>)>,
     {
         self.resource_packs = packs.into_iter().collect();
+        self
+    }
+
+    /// Register the module's trait names for the trait-path method-turbofish
+    /// rejection in call parsing.
+    fn with_trait_names<I>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = String>,
+    {
+        self.trait_names = names.into_iter().collect();
         self
     }
 
@@ -2509,6 +2528,16 @@ pub enum FnPath {
         ty: Ident,
         colon2_token: Token![::],
         method: Ident,
+        /// Type arguments from turbofish on the METHOD segment
+        /// (`Type::method::<T>(...)`). These instantiate a generic method
+        /// template at call sites; empty for non-generic method calls.
+        /// `type_args`/`const_args` on the surrounding [`Expr::FnCall`]
+        /// carry the *type segment's* arguments (`Struct::<T>::method(..)`),
+        /// keeping the two namespaces distinct for monomorphization.
+        method_type_args: Vec<Type>,
+        /// Const arguments on the method segment (`Type::method::<4>(...)`),
+        /// parallel to [`Expr::FnCall::const_args`] for the type segment.
+        method_const_args: Vec<ir::ConstValue>,
         /// The parsed qself type when this path came from `<T>::method()`
         /// syntax (`None` for plain `Type::method()` paths). Retained so
         /// monomorphization can substitute type parameters *structurally*
@@ -3041,6 +3070,8 @@ impl Expr {
                                 ty,
                                 colon2_token: Token![::](seg.ident.span()),
                                 method: seg.ident.clone(),
+                                method_type_args: Vec::new(),
+                                method_const_args: Vec::new(),
                                 qself_ty: Some(qself_ty),
                             },
                             vec![],
@@ -3118,21 +3149,64 @@ impl Expr {
                                 }
                             }
                         }
-                        // The method segment should not have its own generics
-                        if !matches!(syn_path.segments[1].arguments, syn::PathArguments::None) {
-                            return UnsupportedSnafu {
-                                span: syn_path.segments[1].arguments.span(),
-                                note: "generic arguments on the method segment are not supported; \
-                                       use the qualified-self form instead, e.g. `<[u32; \
-                                       4]>::zero()`",
-                            }
-                            .fail();
-                        }
+                        // The method segment may carry its own generics:
+                        // `MyBindGroup::read::<Vec4f>(...)` instantiates a
+                        // generic method. Trait paths keep the rejection —
+                        // the trait path is discarded during transpilation
+                        // (wgsl-rs 2026-09-22), so a turbofish on a trait
+                        // method is unrepresentable. The head type ident
+                        // is checked against the module's trait names.
+                        let (method_type_args, method_const_args) =
+                            match &syn_path.segments[1].arguments {
+                                syn::PathArguments::None => (Vec::new(), Vec::new()),
+                                syn::PathArguments::AngleBracketed(angle_args) => {
+                                    if ctx.trait_names.contains(&ty.to_string()) {
+                                        return UnsupportedSnafu {
+                                            span: syn_path.segments[1].arguments.span(),
+                                            note: "generic arguments on a trait method path are \
+                                                   not supported; the trait path is discarded \
+                                                   during transpilation. Call the method on the \
+                                                   type instead, e.g. `<Type>::method()`",
+                                        }
+                                        .fail();
+                                    }
+                                    let mut ta = Vec::new();
+                                    let mut ca = Vec::new();
+                                    for arg in &angle_args.args {
+                                        match arg {
+                                            syn::GenericArgument::Type(ty_arg) => {
+                                                ta.push(Type::parse(ty_arg, ctx)?);
+                                            }
+                                            syn::GenericArgument::Const(expr) => {
+                                                ca.push(eval_const_arg(expr)?);
+                                            }
+                                            other => {
+                                                return UnsupportedSnafu {
+                                                    span: other.span(),
+                                                    note: "only type and const arguments are \
+                                                           supported in turbofish",
+                                                }
+                                                .fail();
+                                            }
+                                        }
+                                    }
+                                    (ta, ca)
+                                }
+                                other => {
+                                    return UnsupportedSnafu {
+                                        span: other.span(),
+                                        note: "unsupported path arguments on the method segment",
+                                    }
+                                    .fail();
+                                }
+                            };
                         (
                             FnPath::TypeMethod {
                                 ty,
                                 colon2_token: Token![::](syn_path.segments[0].ident.span()),
                                 method,
+                                method_type_args,
+                                method_const_args,
                                 qself_ty: None,
                             },
                             type_args,
@@ -5511,6 +5585,7 @@ impl ItemFn {
             )
         };
         ctx.resource_packs = module_ctx.resource_packs.clone();
+        ctx.trait_names = module_ctx.trait_names.clone();
 
         let mut inputs = syn::punctuated::Punctuated::new();
         for pair in sig.inputs.pairs() {
@@ -5610,19 +5685,74 @@ impl ItemFn {
 
         ensure_ident_is_not_shadowing_builtin(&sig.ident)?;
 
-        // Reject generic methods in impl blocks (methods with their own type
-        // params, as opposed to the impl block's type params).
-        if sig
-            .generics
-            .params
-            .iter()
-            .any(|p| matches!(p, syn::GenericParam::Type(_)))
-        {
-            return UnsupportedSnafu {
-                span: sig.generics.span(),
-                note: "generic methods in impl blocks are not yet supported",
+        // Parse the method's own generics (distinct from the enclosing impl
+        // block's type parameters). Bounds and where clauses are Rust-only
+        // and stripped. Non-generic methods keep their source-level names
+        // and rendering behavior. Generic methods become *method templates*:
+        // monomorphization removes them from the module until a turbofish
+        // call site instantiates one (same treatment as generic free
+        // functions).
+        let mut method_type_params: Vec<syn::Ident> = Vec::new();
+        let mut method_const_params: Vec<syn::Ident> = Vec::new();
+        for param in &sig.generics.params {
+            match param {
+                syn::GenericParam::Type(tp) => {
+                    method_type_params.push(tp.ident.clone());
+                }
+                // Lifetime arguments on reference types are erased during
+                // parsing; a lifetime *parameter* carries no WGSL meaning.
+                // Historically non-type generic params (lifetimes included)
+                // were ignored silently on impl methods, and user code relies
+                // on that, so they stay ignored here rather than rejected.
+                syn::GenericParam::Lifetime(_) => {}
+                syn::GenericParam::Const(cp) => {
+                    if !is_supported_const_param(&cp.ty) {
+                        return UnsupportedSnafu {
+                            span: cp.ty.span(),
+                            note: "only `u32`, `usize`, `i32`, and `bool` const generic \
+                                   parameters are supported in WGSL",
+                        }
+                        .fail();
+                    }
+                    method_const_params.push(cp.ident.clone());
+                }
             }
-            .fail();
+        }
+
+        // Methods may carry their own generics on *generic* impl blocks
+        // (`impl<T> MyStruct<T> { fn my_func<X>(data: Self) -> X }`): the
+        // merged context below puts both the impl's params (T) and the
+        // method's params (X) in scope, and monomorphization substitutes
+        // the impl part at struct-instantiation time and the method part at
+        // call-site turbofish time.
+
+        // Merge the method's params into the impl's context so method
+        // signatures and bodies resolve both `T` (impl) and `X` (method) to
+        // `Type::TypeParam`. The insert checks reject shadowing loudly.
+        let mut fn_ctx = ctx.clone();
+        for ident in &method_type_params {
+            if !fn_ctx.type_params.insert(ident.to_string()) {
+                return UnsupportedSnafu {
+                    span: ident.span(),
+                    note: format!(
+                        "method type parameter `{ident}` shadows a parameter of the enclosing \
+                         impl block; rename one of them"
+                    ),
+                }
+                .fail();
+            }
+        }
+        for ident in &method_const_params {
+            if !fn_ctx.const_params.insert(ident.to_string()) {
+                return UnsupportedSnafu {
+                    span: ident.span(),
+                    note: format!(
+                        "method const parameter `{ident}` shadows a parameter of the enclosing \
+                         impl block; rename one of them"
+                    ),
+                }
+                .fail();
+            }
         }
 
         let fn_attrs = FnAttrs::try_from(attrs)?;
@@ -5630,14 +5760,14 @@ impl ItemFn {
         let mut inputs = syn::punctuated::Punctuated::new();
         for pair in sig.inputs.pairs() {
             let input = pair.value();
-            let arg = FnArg::parse(input, ctx)?;
+            let arg = FnArg::parse(input, &fn_ctx)?;
             inputs.push_value(arg);
             if let Some(comma) = pair.punct() {
                 inputs.push_punct(**comma);
             }
         }
 
-        let mut return_type = ReturnType::parse(&sig.output, ctx)?;
+        let mut return_type = ReturnType::parse(&sig.output, &fn_ctx)?;
         match &mut return_type {
             ReturnType::Default => {}
             ReturnType::Type {
@@ -5661,8 +5791,8 @@ impl ItemFn {
         }
 
         Ok(ItemFn {
-            type_params: vec![],
-            const_params: vec![],
+            type_params: method_type_params,
+            const_params: method_const_params,
             syn_generics: None,
             fn_attrs,
             fn_token: sig.fn_token,
@@ -5670,7 +5800,7 @@ impl ItemFn {
             paren_token: sig.paren_token,
             inputs,
             return_type,
-            block: Block::parse(block, ctx)?,
+            block: Block::parse(block, &fn_ctx)?,
             attrs: ir_attrs,
         })
     }
@@ -6336,7 +6466,15 @@ impl TryFrom<&syn::ItemMod> for ItemMod {
             _ => None,
         });
         let module_ctx = ParseContext::from_type_params(module_type_params.iter().cloned())
-            .with_resource_packs(resource_packs);
+            .with_resource_packs(resource_packs)
+            .with_trait_names(items.iter().filter_map(|item| match item {
+                // Trait definitions are Rust-only passthrough; their names
+                // are recorded so method-segment turbofish stays rejected
+                // on trait paths while instantiating generic methods on
+                // concrete types.
+                syn::Item::Trait(trait_item) => Some(trait_item.ident.to_string()),
+                _ => None,
+            }));
 
         // Second pass: parse each item, re-resolving linkage types using the
         // module-level context so type params are recognized.
@@ -7185,6 +7323,7 @@ impl ItemImpl {
         let mut ctx =
             ParseContext::from_params(type_params.iter().cloned(), const_params.iter().cloned());
         ctx.resource_packs = module_ctx.resource_packs.clone();
+        ctx.trait_names = module_ctx.trait_names.clone();
 
         // Parse the self type. This reuses the general `Type::parse` machinery,
         // which handles simple idents (`Light`, `f32`), fully-applied generic
@@ -11350,19 +11489,252 @@ mod test {
 
 
     #[test]
-    fn parse_generic_impl_method_rejected() {
+    fn parse_generic_impl_method_is_accepted() {
         let item: syn::Item = syn::parse_quote! {
             impl Light {
                 pub fn generic_method<T>(x: T) -> T { x }
             }
         };
         let result = Item::try_from(&item);
+        assert!(result.is_ok(), "expected Ok: {:?}", result.err());
+        let item = result.unwrap();
+        match item {
+            Item::Impl(impl_item) => {
+                assert_eq!(impl_item.items.len(), 1);
+                match &impl_item.items[0] {
+                    ImplItem::Fn(f) => {
+                        assert_eq!(f.ident.to_string(), "generic_method");
+                        assert_eq!(f.type_params.len(), 1);
+                        assert_eq!(f.type_params[0].to_string(), "T");
+                    }
+                    _ => panic!("Expected ImplItem::Fn"),
+                }
+            }
+            _ => panic!("Expected Item::Impl"),
+        }
+    }
+
+    #[test]
+    fn parse_generic_impl_method_resolves_type_param_in_signature() {
+        let item: syn::Item = syn::parse_quote! {
+            impl Light {
+                pub fn generic_method<T>(x: T) -> T { x }
+            }
+        };
+        let item = Item::try_from(&item).unwrap();
+        match item {
+            Item::Impl(impl_item) => match &impl_item.items[0] {
+                ImplItem::Fn(f) => match &f.return_type {
+                    ReturnType::Type { ty, .. } => {
+                        assert!(
+                            matches!(ty.as_ref(), Type::TypeParam { ident, .. } if ident == "T"),
+                            "expected the return type to parse as Type::TypeParam"
+                        );
+                    }
+                    _ => panic!("Expected typed return"),
+                },
+                _ => panic!("Expected ImplItem::Fn"),
+            },
+            _ => panic!("Expected Item::Impl"),
+        }
+    }
+
+    #[test]
+    fn parse_generic_impl_method_with_const_param() {
+        let item: syn::Item = syn::parse_quote! {
+            impl Light {
+                pub fn generic_method<const N: usize>() -> u32 { N as u32 }
+            }
+        };
+        let result = Item::try_from(&item);
+        assert!(result.is_ok(), "expected Ok: {:?}", result.err());
+        let item = result.unwrap();
+        match item {
+            Item::Impl(impl_item) => match &impl_item.items[0] {
+                ImplItem::Fn(f) => {
+                    assert_eq!(f.type_params.len(), 0);
+                    assert_eq!(f.const_params.len(), 1);
+                    assert_eq!(f.const_params[0].to_string(), "N");
+                }
+                _ => panic!("Expected ImplItem::Fn"),
+            },
+            _ => panic!("Expected Item::Impl"),
+        }
+    }
+
+    #[test]
+    fn parse_generic_impl_method_on_generic_impl_accepted() {
+        // Methods may carry their own generics on generic impl blocks
+        // (`impl<T> MyStruct<T> { fn my_func<X>(...) }`): the impl's params
+        // and the method's params are merged into the parse context, and
+        // monomorphization handles the two substitution layers.
+        let item: syn::Item = syn::parse_quote! {
+            impl<T> Pair<T> {
+                pub fn zip<U>(other: U) -> U { other }
+            }
+        };
+        let result = Item::try_from(&item);
+        assert!(result.is_ok(), "expected Ok: {:?}", result.err());
+        let item = result.unwrap();
+        match item {
+            Item::Impl(impl_item) => {
+                assert_eq!(impl_item.type_params.len(), 1);
+                match &impl_item.items[0] {
+                    ImplItem::Fn(f) => {
+                        assert_eq!(f.ident.to_string(), "zip");
+                        assert_eq!(f.type_params.len(), 1);
+                        assert_eq!(f.type_params[0].to_string(), "U");
+                    }
+                    _ => panic!("Expected ImplItem::Fn"),
+                }
+            }
+            _ => panic!("Expected Item::Impl"),
+        }
+    }
+
+    #[test]
+    fn parse_non_generic_impl_method_unchanged() {
+        let item: syn::Item = syn::parse_quote! {
+            impl Light {
+                pub fn method(x: f32) -> f32 { x }
+            }
+        };
+        let item = Item::try_from(&item).unwrap();
+        match item {
+            Item::Impl(impl_item) => match &impl_item.items[0] {
+                ImplItem::Fn(f) => {
+                    assert!(f.type_params.is_empty());
+                    assert!(f.const_params.is_empty());
+                }
+                _ => panic!("Expected ImplItem::Fn"),
+            },
+            _ => panic!("Expected Item::Impl"),
+        }
+    }
+
+    #[test]
+    fn parse_type_method_call_with_method_turbofish() {
+        // `Type::method::<T>(...)` instantiates a generic method; the
+        // method-segment arguments land on the path, distinct from the
+        // type segment's arguments (`Struct::<T>::method(..)`).
+        let item: syn::Item = syn::parse_quote! {
+            pub fn caller() -> u32 {
+                MyBindGroup::read::<Vec4f>(my_bg, id)
+            }
+        };
+        let item = Item::try_from(&item).unwrap();
+        let Item::Fn(f) = item else {
+            panic!("Expected Item::Fn")
+        };
+        let mut found = None;
+        for stmt in &f.block.stmt {
+            if let Stmt::Expr {
+                expr: Expr::FnCall { path, .. },
+                ..
+            } = stmt
+            {
+                found = Some(path.clone());
+            }
+        }
+        let path = found.expect("expected a fn call statement");
+        match path {
+            FnPath::TypeMethod {
+                ty,
+                method,
+                method_type_args,
+                method_const_args,
+                ..
+            } => {
+                assert_eq!(ty.to_string(), "MyBindGroup");
+                assert_eq!(method.to_string(), "read");
+                assert_eq!(method_type_args.len(), 1);
+                assert!(
+                    matches!(
+                        method_type_args[0],
+                        Type::Vector {
+                            elements: 4,
+                            scalar_ty: ScalarType::F32,
+                            ..
+                        }
+                    ),
+                    "expected the turbofish arg to parse as vec4f"
+                );
+                assert!(method_const_args.is_empty());
+            }
+            _ => panic!("Expected FnPath::TypeMethod"),
+        }
+    }
+
+    #[test]
+    fn parse_trait_path_method_turbofish_still_rejected() {
+        // Trait paths are discarded during transpilation (2026-09-22), so
+        // a turbofish on a trait method stays rejected; the module's trait
+        // names drive the distinction at parse time.
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub trait Zeroable {
+                    fn zero() -> Self;
+                }
+
+                pub fn rejected() {
+                    Zeroable::zero::<[u32; 4]>();
+                }
+            }
+        };
+        let result = ItemMod::try_from(&input);
         assert!(result.is_err());
         let err = format!("{}", result.err().unwrap());
         assert!(
-            err.contains("generic methods in impl blocks are not yet supported"),
-            "Expected error about generic impl methods, got: {err}"
+            err.contains("generic arguments on a trait method path are not supported"),
+            "Expected the trait-path rejection, got: {err}"
         );
+    }
+
+    #[test]
+    fn parse_type_method_call_mixed_turbofish() {
+        // Both segments can carry arguments: `Struct::<f32>::method::<u32>(..)`.
+        let item: syn::Item = syn::parse_quote! {
+            pub fn caller(data: Wrapper<f32>) -> u32 {
+                Wrapper::<f32>::unwrap_or::<u32>(data, 1u32)
+            }
+        };
+        let item = Item::try_from(&item).unwrap();
+        let Item::Fn(f) = item else {
+            panic!("Expected Item::Fn")
+        };
+        let mut found = None;
+        for stmt in &f.block.stmt {
+            if let Stmt::Expr {
+                expr: Expr::FnCall {
+                    path, type_args, ..
+                },
+                ..
+            } = stmt
+            {
+                found = Some((path.clone(), type_args.clone()));
+            }
+        }
+        let (path, type_args) = found.expect("expected a fn call statement");
+        match path {
+            FnPath::TypeMethod {
+                ty,
+                method_type_args,
+                ..
+            } => {
+                assert_eq!(ty.to_string(), "Wrapper");
+                assert_eq!(
+                    type_args.len(),
+                    1,
+                    "the type segment's args ride the FnCall"
+                );
+                assert_eq!(
+                    method_type_args.len(),
+                    1,
+                    "the method segment's args ride the path"
+                );
+            }
+            _ => panic!("Expected FnPath::TypeMethod"),
+        }
     }
 
     #[test]

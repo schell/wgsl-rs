@@ -890,7 +890,7 @@ pub fn expr_from_parse(e: &parse::Expr) -> Result<ir::Expr> {
             params,
             ..
         } => ir::Expr::FnCall {
-            path: fn_path(path),
+            path: fn_path(path)?,
             type_args: type_args
                 .iter()
                 .map(ty_from_parse)
@@ -946,13 +946,36 @@ pub fn expr_from_parse(e: &parse::Expr) -> Result<ir::Expr> {
     })
 }
 
-fn fn_path(p: &parse::FnPath) -> ir::FnPath {
+fn fn_path(p: &parse::FnPath) -> Result<ir::FnPath> {
     match p {
-        parse::FnPath::Ident(i) => ir::FnPath::Ident(i.to_string()),
-        parse::FnPath::TypeMethod { ty, method, .. } => ir::FnPath::TypeMethod {
-            ty: ty.to_string(),
-            method: method.to_string(),
-        },
+        parse::FnPath::Ident(i) => Ok(ir::FnPath::Ident(i.to_string())),
+        parse::FnPath::TypeMethod {
+            ty,
+            method,
+            method_type_args,
+            method_const_args,
+            ..
+        } => {
+            // Method-segment turbofish arguments are consumed by
+            // monomorphization: every concrete call site is rewritten to the
+            // mangled instantiation name, and symbolic calls inside shipped
+            // template bodies are fenced at template-generation time. A
+            // leftover here would render the un-mangled `Type_method` name
+            // (or silently drop the arguments), so it is a loud error.
+            if !method_type_args.is_empty() || !method_const_args.is_empty() {
+                return Err(ConvertError::Unsupported {
+                    span: ty.span(),
+                    note: format!(
+                        "generic method call '{}::{}::<...>' was not resolved by monomorphization",
+                        ty, method
+                    ),
+                });
+            }
+            Ok(ir::FnPath::TypeMethod {
+                ty: ty.to_string(),
+                method: method.to_string(),
+            })
+        }
     }
 }
 

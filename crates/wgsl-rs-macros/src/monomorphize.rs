@@ -163,7 +163,8 @@ pub fn run(module: &mut ItemMod) -> Result<MonoResult, crate::parse::Error> {
     let has_templates = !ctx.templates.is_empty()
         || !ctx.struct_templates.is_empty()
         || !ctx.array_impl_templates.is_empty()
-        || !ctx.impl_templates.is_empty();
+        || !ctx.impl_templates.is_empty()
+        || !ctx.method_templates.is_empty();
     if has_templates {
         ctx.discover_instantiations(module)?;
         ctx.process_queue()?;
@@ -173,14 +174,25 @@ pub fn run(module: &mut ItemMod) -> Result<MonoResult, crate::parse::Error> {
     // Resolve cross-module turbofish calls (rewrites call sites and collects
     // instantiation info). This must run before the missing-turbofish check
     // because it clears type_args on cross-module calls.
-    let cross_module_instantiations =
-        collect_cross_module_instantiations(module, &ctx.templates, &ctx.struct_templates)?;
+    let cross_module_instantiations = collect_cross_module_instantiations(
+        module,
+        &ctx.templates,
+        &ctx.struct_templates,
+        &ctx.method_templates,
+        &ctx.impl_templates,
+        &ctx.reserved_names,
+    )?;
 
     // Check for any remaining unresolved turbofish calls (missing turbofish
     // on calls to local generic functions). The visitor takes `&mut` for
     // uniformity but doesn't actually mutate anything.
     for item in &mut module.content {
-        check_unresolved_generic_calls(item, &ctx.templates, &ctx.struct_templates)?;
+        check_unresolved_generic_calls(
+            item,
+            &ctx.templates,
+            &ctx.struct_templates,
+            &ctx.method_templates,
+        )?;
     }
 
     // Template bodies were removed from `module.content` by `apply`, so
@@ -195,6 +207,7 @@ pub fn run(module: &mut ItemMod) -> Result<MonoResult, crate::parse::Error> {
             &mut Item::Fn(Box::new(template.clone())),
             &ctx.templates,
             &ctx.struct_templates,
+            &ctx.method_templates,
         )?;
     }
     for impl_blocks in ctx.impl_templates.values() {
@@ -203,8 +216,20 @@ pub fn run(module: &mut ItemMod) -> Result<MonoResult, crate::parse::Error> {
                 &mut Item::Impl(impl_block.clone()),
                 &ctx.templates,
                 &ctx.struct_templates,
+                &ctx.method_templates,
             )?;
         }
+    }
+    // Method template bodies get the same treatment: they were stripped
+    // from the module by `apply`, and a bare call inside them renders
+    // un-mangled in every eventual instantiation.
+    for method_template in ctx.method_templates.values() {
+        check_unresolved_generic_calls(
+            &mut Item::Fn(Box::new(method_template.clone())),
+            &ctx.templates,
+            &ctx.struct_templates,
+            &ctx.method_templates,
+        )?;
     }
 
     Ok(MonoResult {
@@ -278,6 +303,11 @@ struct MonoCtx {
     /// have already been instantiated, to avoid duplicate generation and
     /// detect collisions. Keyed by the mangled concrete array self type.
     array_impl_seen: BTreeSet<String>,
+    /// Method-level generic templates inside concrete impl blocks, keyed by
+    /// `(mangled self type, method name)`. Collected during partitioning;
+    /// `apply` strips them from the module output and method monomorphization
+    /// instantiates them at turbofish call sites.
+    method_templates: BTreeMap<(String, String), ItemFn>,
     /// Queue of function instantiations to process.
     queue: VecDeque<InstRequest>,
     /// Queue of struct instantiations to process.
@@ -286,6 +316,10 @@ struct MonoCtx {
     seen: BTreeSet<InstKey>,
     /// Set of already-processed or enqueued struct keys.
     struct_seen: BTreeSet<InstKey>,
+    /// Queue of generic-method instantiations to process.
+    method_queue: VecDeque<MethodInstRequest>,
+    /// Set of already-processed or enqueued generic-method keys.
+    method_seen: BTreeSet<InstKey>,
     /// Generated concrete items (functions and structs) to insert into the
     /// module.
     generated: Vec<Item>,
@@ -306,6 +340,37 @@ struct StructInstRequest {
     concrete_consts: Vec<ConstValue>,
 }
 
+/// Where a generic-method instantiation's template comes from.
+enum MethodSource {
+    /// A method template collected from a concrete impl block (or spawned
+    /// from a generic impl at struct-instantiation time), keyed by
+    /// `(mangled self type, method name)` in [`MonoCtx::method_templates`].
+    Concrete {
+        /// The mangled self type the template is keyed under.
+        key_self: String,
+    },
+    /// A method with its own generics inside a generic impl template, keyed
+    /// by the struct it belongs to. The struct-level substitution (impl
+    /// params, `Self`, impl consts) is applied together with the method's
+    /// own arguments at instantiation time.
+    ViaStruct {
+        struct_name: String,
+        struct_type_args: Vec<Type>,
+        struct_const_args: Vec<ConstValue>,
+    },
+}
+
+/// A request to instantiate a generic method with concrete types.
+struct MethodInstRequest {
+    span: Span,
+    source: MethodSource,
+    method: String,
+    /// The method's own type arguments (the method-segment turbofish).
+    method_type_args: Vec<Type>,
+    /// The method's own const arguments.
+    method_const_args: Vec<ConstValue>,
+}
+
 impl MonoCtx {
     /// Partition module items into templates and concrete items, collecting
     /// reserved names.
@@ -315,6 +380,7 @@ impl MonoCtx {
         let mut impl_templates: BTreeMap<String, Vec<ItemImpl>> = BTreeMap::new();
         let mut array_impl_templates: BTreeMap<String, Vec<ItemImpl>> = BTreeMap::new();
         let array_impl_seen: BTreeSet<String> = BTreeSet::new();
+        let mut method_templates: BTreeMap<(String, String), ItemFn> = BTreeMap::new();
         let mut reserved_names = BTreeSet::new();
 
         for item in &module.content {
@@ -406,9 +472,37 @@ impl MonoCtx {
                         // using the mangled self type (e.g. `Light`,
                         // `array_u32_4` for `[u32; 4]`).
                         let self_ty_mangled = mangle_type(&impl_item.self_ty)?;
+                        // Method-level generics inside a concrete impl block
+                        // are method templates: collect them under
+                        // (self type, method). They neither reserve their
+                        // bare mangled name nor render into the module
+                        // output (apply strips them).
+                        for ii in &impl_item.items {
+                            if let crate::parse::ImplItem::Fn(f) = ii
+                                && (!f.type_params.is_empty() || !f.const_params.is_empty())
+                            {
+                                let key = (self_ty_mangled.clone(), f.ident.to_string());
+                                if method_templates.insert(key, f.as_ref().clone()).is_some() {
+                                    return Err(crate::parse::Error::unsupported(
+                                        f.ident.span(),
+                                        format!(
+                                            "duplicate generic method '{}': another impl block \
+                                             already defines a generic method with this name",
+                                            f.ident
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
                         for ii in &impl_item.items {
                             match ii {
                                 crate::parse::ImplItem::Fn(f) => {
+                                    if !f.type_params.is_empty() || !f.const_params.is_empty() {
+                                        // Method template — collected above,
+                                        // no reserved name under the bare
+                                        // mangled form.
+                                        continue;
+                                    }
                                     let mangled = mangle(&[&self_ty_mangled, &f.ident.to_string()]);
                                     if !reserved_names.insert(mangled.clone()) {
                                         return Err(crate::parse::Error::unsupported(
@@ -457,8 +551,11 @@ impl MonoCtx {
             struct_queue: VecDeque::new(),
             seen: BTreeSet::new(),
             struct_seen: BTreeSet::new(),
+            method_queue: VecDeque::new(),
+            method_seen: BTreeSet::new(),
             generated: Vec::new(),
             reserved_names,
+            method_templates,
         })
     }
 
@@ -471,13 +568,14 @@ impl MonoCtx {
     /// converted to IR and the type params are replaced with concrete types
     /// via `wgsl_rs_ir::substitute_items`.
     fn generate_template_macros(
-        &self,
+        &mut self,
         _module: &ItemMod,
     ) -> Result<Vec<TemplateMacro>, crate::parse::Error> {
         let mut macros = Vec::new();
 
         // --- Generic struct templates ---
-        for template in self.struct_templates.values() {
+        let struct_templates: Vec<ItemStruct> = self.struct_templates.values().cloned().collect();
+        for template in &struct_templates {
             // Clone the struct template; clear `type_params` so it parses
             // as a concrete struct definition. The `Type::TypeParam`
             // nodes inside field types remain in place — runtime
@@ -492,11 +590,24 @@ impl MonoCtx {
             // Runtime renaming will produce e.g. `Pair_f32_sum` from
             // `Pair_sum`.
             let original_name = template.ident.to_string();
-            if let Some(impl_blocks) = self.impl_templates.get(&original_name) {
+            if let Some(impl_blocks) = self.impl_templates.get(&original_name).cloned() {
                 for impl_block in impl_blocks {
                     let mut impl_clone = impl_block.clone();
                     impl_clone.type_params.clear();
                     impl_clone.const_params.clear();
+                    // Methods with their own generics instantiate at macro
+                    // time in their defining module (`instantiate_method`);
+                    // the runtime template instantiator cannot produce
+                    // them, so they are excluded from shipped template
+                    // items. A cross-module consumer needing such a method
+                    // fails loudly at WGSL assembly with an unresolved
+                    // identifier.
+                    impl_clone.items.retain(|ii| match ii {
+                        crate::parse::ImplItem::Fn(f) => {
+                            f.type_params.is_empty() && f.const_params.is_empty()
+                        }
+                        _ => true,
+                    });
                     // Resolve `Self` to the template's base ident so the
                     // runtime rename pass (which mangles `Id` → `Id_f32`
                     // in lockstep with the struct definition) also
@@ -516,6 +627,9 @@ impl MonoCtx {
                         &original_name,
                         &template.type_params,
                     );
+                    // Resolve concrete method-turbofish call sites in the
+                    // shipped body and fence symbolic ones.
+                    self.prepare_shipped_template_item(&mut impl_item)?;
                     items.push(impl_item);
                 }
             }
@@ -545,7 +659,8 @@ impl MonoCtx {
         }
 
         // --- Generic function templates ---
-        for template in self.templates.values() {
+        let fn_templates: Vec<ItemFn> = self.templates.values().cloned().collect();
+        for template in &fn_templates {
             // Clone and clear `type_params` and `const_params` so the IR
             // conversion sees a concrete-looking function. `Type::TypeParam`
             // and `Expr::Ident` (const-param references) stay in place;
@@ -568,19 +683,54 @@ impl MonoCtx {
             // Compute transitive dependencies by scanning the original
             // (pre-substitution) template body for turbofish calls to
             // other generic functions.
-            let dependencies =
-                collect_template_dependencies(&template.block, &self.templates, &type_param_names)?;
+            let dependencies = {
+                let templates_ref = &self.templates;
+                collect_template_dependencies(&template.block, templates_ref, &type_param_names)?
+            };
+
+            // Resolve concrete method-turbofish call sites in the shipped
+            // body (instantiating that method eagerly at macro time) and
+            // fence symbolic ones.
+            let mut fn_item = Item::Fn(Box::new(fn_clone));
+            self.prepare_shipped_template_item(&mut fn_item)?;
 
             macros.push(TemplateMacro {
                 fn_name: template.ident.to_string(),
                 type_param_names,
                 const_param_names,
-                items: vec![Item::Fn(Box::new(fn_clone))],
+                items: vec![fn_item],
                 dependencies,
             });
         }
 
         Ok(macros)
+    }
+
+    /// Resolve concrete method-turbofish calls inside a shipped template
+    /// item and fence symbolic ones.
+    ///
+    /// Shipping (the cross-module template machinery) happens at parse time
+    /// with the template body as written, and the runtime template
+    /// instantiator cannot instantiate generic methods. So a call like
+    /// `Counter::add::<u32>(..)` inside a template body is instantiated
+    /// right now (the instantiation enters `generated`, so the assembled
+    /// module contains it) and the call site is rewritten to the mangled
+    /// instance name, while a call carrying the enclosing template's
+    /// parameters (`Wrapper::<T>::unwrap_or::<X>(..)`) is a loud error.
+    fn prepare_shipped_template_item(
+        &mut self,
+        item: &mut Item,
+    ) -> Result<(), crate::parse::Error> {
+        // Enqueue concrete method-turbofish calls; routes through the same
+        // discovery arm used for ordinary call sites.
+        self.visit_item(item)?;
+        // Rewrite the surviving (concrete) call sites to mangled instance
+        // names and fence symbolic leftovers.
+        let mut ship = ShipMethodRewrite {
+            struct_templates: &self.struct_templates,
+        };
+        ship.visit_item(item)?;
+        Ok(())
     }
 
     /// Walk all concrete items to find turbofish call sites and generic
@@ -622,7 +772,10 @@ impl MonoCtx {
             // Process struct queue first (struct defs must come before
             // functions that use them).
             while let Some(request) = self.struct_queue.pop_front() {
-                if self.generated.len() + self.struct_queue.len() + self.queue.len()
+                if self.generated.len()
+                    + self.struct_queue.len()
+                    + self.queue.len()
+                    + self.method_queue.len()
                     > MAX_INSTANTIATIONS
                 {
                     return Err(crate::parse::Error::unsupported(
@@ -636,7 +789,10 @@ impl MonoCtx {
 
             // Process function queue
             while let Some(request) = self.queue.pop_front() {
-                if self.generated.len() + self.queue.len() + self.struct_queue.len()
+                if self.generated.len()
+                    + self.queue.len()
+                    + self.struct_queue.len()
+                    + self.method_queue.len()
                     > MAX_INSTANTIATIONS
                 {
                     return Err(crate::parse::Error::unsupported(
@@ -645,6 +801,26 @@ impl MonoCtx {
                     ));
                 }
                 self.instantiate(request)?;
+                made_progress = true;
+            }
+
+            // Process method queue last per iteration: struct instantiations
+            // spawn the method templates generic-impl methods need
+            // (`MethodSource::Concrete` lookups), so those must exist before
+            // method requests are processed.
+            while let Some(request) = self.method_queue.pop_front() {
+                if self.generated.len()
+                    + self.queue.len()
+                    + self.method_queue.len()
+                    + self.struct_queue.len()
+                    > MAX_INSTANTIATIONS
+                {
+                    return Err(crate::parse::Error::unsupported(
+                        request.span,
+                        format!("exceeded maximum of {MAX_INSTANTIATIONS} generic instantiations"),
+                    ));
+                }
+                self.instantiate_method(request)?;
                 made_progress = true;
             }
 
@@ -708,6 +884,180 @@ impl MonoCtx {
         }
 
         // Substitute in block (types and call sites)
+        substitute_block(&mut mono_fn.block, &subst, &consts);
+
+        // Discover any new instantiations from the monomorphized body.
+        self.visit_fn(&mut mono_fn)?;
+
+        self.generated.push(Item::Fn(Box::new(mono_fn)));
+        Ok(())
+    }
+
+    /// Instantiate a generic method template with concrete types.
+    ///
+    /// Two sources feed this queue: method templates collected from concrete
+    /// impl blocks (or spawned from generic impls at struct-instantiation
+    /// time), keyed by `(mangled self type, method name)` in
+    /// [`MonoCtx::method_templates`] ([`MethodSource::Concrete`]), and
+    /// methods with their own generics still inside generic impl templates,
+    /// keyed by their struct ([`MethodSource::ViaStruct`]). The emitted WGSL
+    /// function is named `mangle([self_type, method, arg_mangles...])`,
+    /// matching the name [`RewriteNamesVisitor`] writes at rewritten call
+    /// sites.
+    fn instantiate_method(
+        &mut self,
+        request: MethodInstRequest,
+    ) -> Result<(), crate::parse::Error> {
+        let (template, mangled_self, struct_subst, struct_consts) = match &request.source {
+            MethodSource::Concrete { key_self } => {
+                let template = self
+                    .method_templates
+                    .get(&(key_self.clone(), request.method.clone()))
+                    .cloned()
+                    .ok_or_else(|| {
+                        crate::parse::Error::unsupported(
+                            request.span,
+                            format!(
+                                "no generic method '{}::{}' is registered in this module",
+                                key_self, request.method
+                            ),
+                        )
+                    })?;
+                // Concrete-impl method templates carry no impl-level
+                // substitution (and their `Self` was resolved at parse
+                // time); instantiated-impl spawns had the struct-level part
+                // applied when they were spawned.
+                (template, key_self.clone(), BTreeMap::new(), BTreeMap::new())
+            }
+            MethodSource::ViaStruct {
+                struct_name,
+                struct_type_args,
+                struct_const_args,
+            } => {
+                let mangled_self = mangle_name(struct_name, struct_type_args, struct_const_args)?;
+                let (template, impl_type_params, impl_const_params) = {
+                    let impl_blocks = self.impl_templates.get(struct_name).ok_or_else(|| {
+                        crate::parse::Error::unsupported(
+                            request.span,
+                            format!("no impl templates are registered for '{struct_name}'"),
+                        )
+                    })?;
+                    let mut candidates: Vec<(&ItemFn, Vec<Ident>, Vec<Ident>)> = Vec::new();
+                    for block in impl_blocks {
+                        for ii in &block.items {
+                            if let crate::parse::ImplItem::Fn(f) = ii
+                                && f.ident == request.method
+                                && (!f.type_params.is_empty() || !f.const_params.is_empty())
+                            {
+                                candidates.push((
+                                    f,
+                                    block.type_params.clone(),
+                                    block.const_params.clone(),
+                                ));
+                            }
+                        }
+                    }
+                    match candidates.len() {
+                        0 => {
+                            return Err(crate::parse::Error::unsupported(
+                                request.span,
+                                format!(
+                                    "no generic method '{}::{}' was found in the impl blocks of \
+                                     '{}'",
+                                    struct_name, request.method, struct_name
+                                ),
+                            ));
+                        }
+                        1 => {
+                            let (f, tps, cps) =
+                                candidates.pop().expect("candidates.len() == 1 was checked");
+                            (f.clone(), tps, cps)
+                        }
+                        _ => {
+                            return Err(crate::parse::Error::unsupported(
+                                request.span,
+                                format!(
+                                    "multiple generic methods named '{}' across the impl blocks \
+                                     of '{}': the instance '{}::{}' would be ambiguous",
+                                    request.method, struct_name, mangled_self, request.method
+                                ),
+                            ));
+                        }
+                    }
+                };
+                let mut struct_subst: BTreeMap<String, Type> = impl_type_params
+                    .iter()
+                    .zip(struct_type_args.iter())
+                    .map(|(param, ty)| (param.to_string(), ty.clone()))
+                    .collect();
+                // `Self` resolves to the struct instance, exactly as the
+                // non-generic impl-method instantiation does.
+                struct_subst.insert(
+                    "Self".to_string(),
+                    Type::Struct {
+                        ident: Ident::new(&mangled_self, request.span),
+                        type_args: vec![],
+                        const_args: vec![],
+                    },
+                );
+                let struct_consts: BTreeMap<String, ConstValue> = impl_const_params
+                    .iter()
+                    .zip(struct_const_args.iter())
+                    .map(|(param, v)| (param.to_string(), *v))
+                    .collect();
+                (template, mangled_self, struct_subst, struct_consts)
+            }
+        };
+
+        let full_name = mangle_method_name(
+            &mangled_self,
+            &request.method,
+            &request.method_type_args,
+            &request.method_const_args,
+        )?;
+
+        // Check for name collisions
+        if self.reserved_names.contains(&full_name) {
+            return Err(crate::parse::Error::unsupported(
+                request.span,
+                format!(
+                    "generated monomorphized method name '{full_name}' collides with an existing \
+                     function"
+                ),
+            ));
+        }
+        self.reserved_names.insert(full_name.clone());
+
+        // Substitution maps: struct level first, then the method's own
+        // arguments. Method params and impl params are disjoint by parse.
+        let mut subst = struct_subst;
+        for (param, ty) in template
+            .type_params
+            .iter()
+            .zip(request.method_type_args.iter())
+        {
+            subst.insert(param.to_string(), ty.clone());
+        }
+        let mut consts = struct_consts;
+        for (param, value) in template
+            .const_params
+            .iter()
+            .zip(request.method_const_args.iter())
+        {
+            consts.insert(param.to_string(), *value);
+        }
+
+        let mut mono_fn = template.clone();
+        mono_fn.type_params.clear();
+        mono_fn.const_params.clear();
+        mono_fn.ident = Ident::new(&full_name, template.ident.span());
+
+        for pair in mono_fn.inputs.iter_mut() {
+            substitute_type(&mut pair.ty, &subst, &consts);
+        }
+        if let ReturnType::Type { ty, .. } = &mut mono_fn.return_type {
+            substitute_type(ty, &subst, &consts);
+        }
         substitute_block(&mut mono_fn.block, &subst, &consts);
 
         // Discover any new instantiations from the monomorphized body.
@@ -802,10 +1152,55 @@ impl MonoCtx {
                     .map(|(param, n)| (param.to_string(), *n))
                     .collect();
 
+                // Pass 1: spawn method templates for methods with their own
+                // generics, keyed by the *instance* self type. They are
+                // instantiated lazily by method-turbofish call sites
+                // (`instantiate_method`) and are not emitted here, so a
+                // method that is never instantiated contributes no WGSL.
+                // Spawning happens for every impl block BEFORE pass 2 so
+                // sibling-method calls (`Self::other::<T>(..)`) discovered
+                // during pass 2's `visit_fn` resolve against existing
+                // templates.
+                for ii in &impl_template.items {
+                    if let crate::parse::ImplItem::Fn(f) = ii
+                        && (!f.type_params.is_empty() || !f.const_params.is_empty())
+                    {
+                        let mut template = (**f).clone();
+                        for pair in template.inputs.iter_mut() {
+                            substitute_type(&mut pair.ty, &impl_subst, &impl_consts);
+                        }
+                        if let ReturnType::Type { ty, .. } = &mut template.return_type {
+                            substitute_type(ty, &impl_subst, &impl_consts);
+                        }
+                        substitute_block(&mut template.block, &impl_subst, &impl_consts);
+                        let key = (mangled_name.clone(), f.ident.to_string());
+                        if self.method_templates.insert(key, template).is_some() {
+                            return Err(crate::parse::Error::unsupported(
+                                f.ident.span(),
+                                format!(
+                                    "duplicate generic method '{}': the instantiations of '{}' \
+                                     would collide",
+                                    f.ident, mangled_name
+                                ),
+                            ));
+                        }
+                        // No visit_fn here: nested instantiations are
+                        // discovered when the method template is itself
+                        // instantiated, so uncalled methods generate nothing.
+                    }
+                }
+
                 // Monomorphize each method and constant
                 for ii in &impl_template.items {
                     match ii {
                         crate::parse::ImplItem::Fn(f) => {
+                            // Methods with their own generics became method
+                            // templates in pass 1 above: they instantiate on
+                            // method-turbofish call sites and are never
+                            // emitted as plain concrete methods here.
+                            if !f.type_params.is_empty() || !f.const_params.is_empty() {
+                                continue;
+                            }
                             let method_mangled_name =
                                 mangle(&[&mangled_name, &f.ident.to_string()]);
 
@@ -1089,15 +1484,101 @@ impl MonoCtx {
             _ => true,
         });
 
+        // Strip method-level generic templates from the concrete impl blocks
+        // that remain. The impl block itself is concrete (its self type has
+        // no parameters) — only the templated methods are removed, pending
+        // instantiation at turbofish call sites.
+        for item in &mut module.content {
+            if let Item::Impl(impl_item) = item {
+                impl_item.items.retain(|ii| match ii {
+                    crate::parse::ImplItem::Fn(f) => {
+                        f.type_params.is_empty() && f.const_params.is_empty()
+                    }
+                    _ => true,
+                });
+            }
+        }
+
         // Add generated monomorphized items
         module.content.extend(self.generated.clone());
 
         // Rewrite all call sites and struct types in all items
         for item in &mut module.content {
-            rewrite_names_in_item(item, &self.templates, &self.struct_templates);
+            rewrite_names_in_item(
+                item,
+                &self.templates,
+                &self.struct_templates,
+                &self.reserved_names,
+            );
         }
 
         Ok(())
+    }
+}
+
+/// Rewrite concrete method-turbofish call sites inside shipped template
+/// clones to their mangled instance names ([`mangle_method_name`], the
+/// same computation the definition side uses) and fence symbolic ones.
+struct ShipMethodRewrite<'a> {
+    struct_templates: &'a BTreeMap<String, ItemStruct>,
+}
+
+impl ParseVisitorMut for ShipMethodRewrite<'_> {
+    fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), crate::parse::Error> {
+        if let Expr::FnCall {
+            path,
+            type_args,
+            const_args,
+            ..
+        } = expr
+            && let FnPath::TypeMethod {
+                ty,
+                method,
+                method_type_args,
+                method_const_args,
+                ..
+            } = path
+            && (!method_type_args.is_empty() || !method_const_args.is_empty())
+        {
+            let symbolic = method_type_args.iter().any(contains_type_param)
+                || (self.struct_templates.contains_key(&ty.to_string())
+                    && type_args.iter().any(contains_type_param));
+            if symbolic {
+                return Err(crate::parse::Error::unsupported(
+                    ty.span(),
+                    format!(
+                        "calling generic method '{}::{}' with the enclosing template's parameters \
+                         inside a template body is not yet supported: the runtime template \
+                         instantiator cannot instantiate generic methods. Concretize the call or \
+                         move it out of the template body",
+                        ty, method
+                    ),
+                ));
+            }
+            let base = if self.struct_templates.contains_key(&ty.to_string()) {
+                mangle_name(&ty.to_string(), type_args, const_args)
+                    .expect("mangle_name should not fail for concrete types")
+            } else {
+                crate::parse::builtin_wgsl_type_name(&ty.to_string())
+                    .unwrap_or_else(|| ty.to_string())
+            };
+            let full = mangle_method_name(
+                &base,
+                &method.to_string(),
+                method_type_args,
+                method_const_args,
+            )
+            .expect("mangle_type should not fail for concrete types");
+            // Clear the borrowed fields before the path itself is replaced:
+            // `method_type_args`/`method_const_args` borrow the path.
+            let span = ty.span();
+            method_type_args.clear();
+            method_const_args.clear();
+            type_args.clear();
+            const_args.clear();
+            *path = FnPath::Ident(Ident::new(&full, span));
+        }
+        parse_visitor::walk_expr(self, expr)
     }
 }
 
@@ -1218,14 +1699,22 @@ impl ParseVisitorMut for MonoCtx {
             params,
             ..
         } = expr
-            && (!type_args.is_empty() || !const_args.is_empty())
         {
-            let fn_name = match path {
-                FnPath::Ident(id) => id.to_string(),
-                FnPath::TypeMethod { ty, method, .. } => {
-                    mangle(&[&ty.to_string(), &method.to_string()])
-                }
+            let has_struct_args = !type_args.is_empty() || !const_args.is_empty();
+            let has_method_args = match &*path {
+                FnPath::TypeMethod {
+                    method_type_args,
+                    method_const_args,
+                    ..
+                } => !method_type_args.is_empty() || !method_const_args.is_empty(),
+                FnPath::Ident(_) => false,
             };
+            if !has_struct_args && !has_method_args {
+                // Bare call: unresolved-turbofish checks live in
+                // `CheckUnresolvedVisitor` (post-`apply`).
+                parse_visitor::walk_expr(self, expr)?;
+                return Ok(());
+            }
             let span = match path {
                 FnPath::Ident(id) => id.span(),
                 FnPath::TypeMethod { ty, .. } => ty.span(),
@@ -1233,8 +1722,19 @@ impl ParseVisitorMut for MonoCtx {
 
             // `Pair::<f32>::first(p)` — enqueue the struct instantiation
             // (the impl-method instantiation falls out of struct
-            // monomorphization).
-            if let FnPath::TypeMethod { ty, .. } = path {
+            // monomorphization). With method-level turbofish as well
+            // (`Wrapper::<f32>::unwrap_or::<u32>(...)`), the generic method
+            // is resolved against the struct's impl templates and a
+            // [`MethodInstRequest`] is enqueued; a missing method turbofish
+            // on a generic method is a loud error (wgsl-rs#237 pattern).
+            if let FnPath::TypeMethod {
+                ty,
+                method,
+                method_type_args,
+                method_const_args,
+                ..
+            } = path
+            {
                 let ty_name = ty.to_string();
                 if let Some(struct_tmpl) = self.struct_templates.get(&ty_name) {
                     let total_params =
@@ -1273,8 +1773,169 @@ impl ParseVisitorMut for MonoCtx {
                             });
                         }
                     }
+
+                    let impl_has_generic_method =
+                        self.impl_templates.get(&ty_name).is_some_and(|blocks| {
+                            blocks.iter().any(|block| {
+                                block.items.iter().any(|ii| {
+                                    matches!(
+                                        ii,
+                                        crate::parse::ImplItem::Fn(f)
+                                            if f.ident == *method
+                                                && (!f.type_params.is_empty()
+                                                    || !f.const_params.is_empty())
+                                    )
+                                })
+                            })
+                        });
+                    if has_method_args {
+                        if !impl_has_generic_method {
+                            return Err(crate::parse::Error::unsupported(
+                                span,
+                                format!(
+                                    "'{ty_name}::{}' is not a method with generic parameters, but \
+                                     was called with generic arguments",
+                                    method
+                                ),
+                            ));
+                        }
+                        let all_concrete = type_args.iter().all(|ta| !contains_type_param(ta))
+                            && method_type_args.iter().all(|ta| !contains_type_param(ta));
+                        if all_concrete {
+                            let mut key_type_args: Vec<TypeKey> = type_args
+                                .iter()
+                                .map(type_to_key)
+                                .collect::<Result<Vec<_>, _>>()?;
+                            key_type_args.extend(
+                                method_type_args
+                                    .iter()
+                                    .map(type_to_key)
+                                    .collect::<Result<Vec<_>, _>>()?,
+                            );
+                            let mut key_consts = const_args.clone();
+                            key_consts.extend(method_const_args.iter().cloned());
+                            let key = InstKey {
+                                fn_name: format!("{ty_name}::{}", method),
+                                type_args: key_type_args,
+                                const_args: key_consts,
+                            };
+                            if !self.method_seen.contains(&key) {
+                                self.method_seen.insert(key.clone());
+                                self.method_queue.push_back(MethodInstRequest {
+                                    span,
+                                    source: MethodSource::ViaStruct {
+                                        struct_name: ty_name.clone(),
+                                        struct_type_args: type_args.clone(),
+                                        struct_const_args: const_args.clone(),
+                                    },
+                                    method: method.to_string(),
+                                    method_type_args: method_type_args.clone(),
+                                    method_const_args: method_const_args.clone(),
+                                });
+                            }
+                        }
+                        // Symbolic arguments resolve transitively when the
+                        // enclosing template is instantiated; the shipped-
+                        // template fence reports the cross-module cases.
+                    } else if impl_has_generic_method {
+                        let mut param_names: Vec<String> = struct_tmpl
+                            .type_params
+                            .iter()
+                            .map(|p| p.to_string())
+                            .collect();
+                        param_names.extend(struct_tmpl.const_params.iter().map(|p| p.to_string()));
+                        return Err(crate::parse::Error::unsupported(
+                            span,
+                            format!(
+                                "calling generic method '{ty_name}::{}' requires generic \
+                                 arguments, e.g., {ty_name}::<{}>::{}::<...>(...)",
+                                method,
+                                param_names.join(", "),
+                                method
+                            ),
+                        ));
+                    }
+                } else if has_method_args {
+                    // The head is not a struct template: resolve against
+                    // method templates keyed by the mangled head (concrete
+                    // impl methods, including std-vector impls via the
+                    // builtin type-name table); unknown heads defer to the
+                    // cross-module pass.
+                    let head = ty.to_string();
+                    let head_mangled =
+                        crate::parse::builtin_wgsl_type_name(&head).unwrap_or_else(|| head.clone());
+                    if let Some(template) = self
+                        .method_templates
+                        .get(&(head_mangled.clone(), method.to_string()))
+                    {
+                        let total_params = template.type_params.len() + template.const_params.len();
+                        let total_args = method_type_args.len() + method_const_args.len();
+                        if total_params != total_args {
+                            return Err(crate::parse::Error::unsupported(
+                                span,
+                                format!(
+                                    "'{ty_name}::{}' expects {} generic argument(s) ({} type + {} \
+                                     const), but {} were provided",
+                                    method,
+                                    total_params,
+                                    template.type_params.len(),
+                                    template.const_params.len(),
+                                    total_args
+                                ),
+                            ));
+                        }
+                        if method_type_args.iter().all(|ta| !contains_type_param(ta)) {
+                            let key = InstKey {
+                                fn_name: format!("{head_mangled}::{}", method),
+                                type_args: method_type_args
+                                    .iter()
+                                    .map(type_to_key)
+                                    .collect::<Result<Vec<_>, _>>()?,
+                                const_args: method_const_args.clone(),
+                            };
+                            if !self.method_seen.contains(&key) {
+                                self.method_seen.insert(key.clone());
+                                self.method_queue.push_back(MethodInstRequest {
+                                    span,
+                                    source: MethodSource::Concrete {
+                                        key_self: head_mangled.clone(),
+                                    },
+                                    method: method.to_string(),
+                                    method_type_args: method_type_args.clone(),
+                                    method_const_args: method_const_args.clone(),
+                                });
+                            }
+                        }
+                    } else {
+                        let bare = mangle(&[&head_mangled, &method.to_string()]);
+                        if self.reserved_names.contains(&bare) {
+                            return Err(crate::parse::Error::unsupported(
+                                span,
+                                format!(
+                                    "'{ty_name}::{}' is not a method with generic parameters, but \
+                                     was called with generic arguments",
+                                    method
+                                ),
+                            ));
+                        }
+                        // Unknown heads (imported modules) are reported by
+                        // the cross-module pass below.
+                    }
+                    // Method resolution handled everything for this call;
+                    // recurse into the arguments.
+                    for param in params.iter_mut() {
+                        self.visit_expr(param)?;
+                    }
+                    return Ok(());
                 }
             }
+
+            let fn_name = match &*path {
+                FnPath::Ident(id) => id.to_string(),
+                FnPath::TypeMethod { ty, method, .. } => {
+                    mangle(&[&ty.to_string(), &method.to_string()])
+                }
+            };
 
             if let Some(template) = self.templates.get(&fn_name) {
                 let total_params = template.type_params.len() + template.const_params.len();
@@ -1510,6 +2171,110 @@ impl ParseVisitorMut for SubstituteVisitor<'_> {
         }
         parse_visitor::walk_expr(self, expr)
     }
+
+    fn visit_stmt(&mut self, stmt: &mut Stmt) -> Result<(), crate::parse::Error> {
+        // Statement macros carry opaque argument strings (e.g.
+        // `slab_read!(T, slab, id.index, output)`); substitution must reach
+        // inside them or extensions lowering the macro receive unresolved
+        // parameter names in every instantiated template. A macro statement
+        // is a leaf: nothing inside it is walked further.
+        if let Stmt::Macro { args, .. } = stmt {
+            substitute_macro_args(args, self.subst, self.consts)?;
+            return Ok(());
+        }
+        parse_visitor::walk_stmt(self, stmt)
+    }
+}
+
+/// Substitute type/const parameters inside a statement macro's argument
+/// string. The arguments are re-tokenized; every identifier matching a
+/// parameter name is replaced with the concrete type's identifier spelling
+/// (the same [`type_to_ident`] form the WGSL emitter uses for paths, e.g.
+/// `vec4f` or the instance struct name) or the const value's token form
+/// (`4`, `-4`, `true`). Macro args are opaque to the IR, so the extension
+/// lowering the macro (e.g. crabslab's `slab_read!`) re-parses these
+/// tokens.
+fn substitute_macro_args(
+    args: &mut String,
+    subst: &BTreeMap<String, Type>,
+    consts: &BTreeMap<String, ConstValue>,
+) -> Result<(), crate::parse::Error> {
+    if subst.is_empty() && consts.is_empty() {
+        return Ok(());
+    }
+    let stream: proc_macro2::TokenStream = args.parse().map_err(|e| {
+        crate::parse::Error::unsupported(
+            proc_macro2::Span::call_site(),
+            format!("failed to re-tokenize statement macro arguments '{args}': {e}"),
+        )
+    })?;
+    let mut replaced = false;
+    let substituted = substitute_macro_tokens(stream, subst, consts, &mut replaced);
+    if replaced {
+        *args = substituted.to_string();
+    }
+    Ok(())
+}
+
+/// Rewrite one token stream, recursing through delimiter groups.
+fn substitute_macro_tokens(
+    stream: proc_macro2::TokenStream,
+    subst: &BTreeMap<String, Type>,
+    consts: &BTreeMap<String, ConstValue>,
+    replaced: &mut bool,
+) -> proc_macro2::TokenStream {
+    let mut out: proc_macro2::TokenStream = proc_macro2::TokenStream::new();
+    for tt in stream {
+        match tt {
+            proc_macro2::TokenTree::Group(group) => {
+                let inner = substitute_macro_tokens(group.stream(), subst, consts, replaced);
+                let mut new_group = proc_macro2::Group::new(group.delimiter(), inner);
+                new_group.set_span(group.span());
+                out.extend([proc_macro2::TokenTree::Group(new_group)]);
+            }
+            proc_macro2::TokenTree::Ident(ident) => {
+                let name = ident.to_string();
+                let span = ident.span();
+                if let Some(concrete) = subst.get(&name) {
+                    *replaced = true;
+                    let spelling = type_to_ident(concrete, span).to_string();
+                    out.extend([proc_macro2::TokenTree::Ident(proc_macro2::Ident::new(
+                        &spelling, span,
+                    ))]);
+                } else if let Some(&value) = consts.get(&name) {
+                    *replaced = true;
+                    match value {
+                        ConstValue::Bool(b) => {
+                            let spelling = if b { "true" } else { "false" };
+                            out.extend([proc_macro2::TokenTree::Ident(proc_macro2::Ident::new(
+                                spelling, span,
+                            ))]);
+                        }
+                        ConstValue::Int(n) if n >= 0 => {
+                            out.extend([proc_macro2::TokenTree::Literal(
+                                proc_macro2::Literal::u64_unsuffixed(n.unsigned_abs()),
+                            )])
+                        }
+                        ConstValue::Int(n) => {
+                            out.extend([
+                                proc_macro2::TokenTree::Punct(proc_macro2::Punct::new(
+                                    '-',
+                                    proc_macro2::Spacing::Alone,
+                                )),
+                                proc_macro2::TokenTree::Literal(
+                                    proc_macro2::Literal::u64_unsuffixed(n.unsigned_abs()),
+                                ),
+                            ]);
+                        }
+                    }
+                } else {
+                    out.extend([proc_macro2::TokenTree::Ident(ident)]);
+                }
+            }
+            other => out.extend([other]),
+        }
+    }
+    out
 }
 
 /// Build the parse-side expression for a concrete const-generic value.
@@ -1590,6 +2355,10 @@ fn substitute_expr(
 struct RewriteNamesVisitor<'a> {
     fn_templates: &'a BTreeMap<String, ItemFn>,
     struct_templates: &'a BTreeMap<String, ItemStruct>,
+    /// Mangled names of everything concrete, including instantiated generic
+    /// methods — used to confirm a rewritten `Type::method::<T>(...)` call
+    /// resolves to a name that was actually generated.
+    reserved_names: &'a BTreeSet<String>,
 }
 
 impl ParseVisitorMut for RewriteNamesVisitor<'_> {
@@ -1619,7 +2388,17 @@ impl ParseVisitorMut for RewriteNamesVisitor<'_> {
                 type_args,
                 const_args,
                 ..
-            } if !type_args.is_empty() || !const_args.is_empty() => {
+            } if !type_args.is_empty()
+                || !const_args.is_empty()
+                || matches!(
+                    &*path,
+                    FnPath::TypeMethod {
+                        method_type_args,
+                        method_const_args,
+                        ..
+                    } if !method_type_args.is_empty() || !method_const_args.is_empty()
+                ) =>
+            {
                 // First try fn-template name mangling (covers both
                 // free generic functions and `Type::method` calls
                 // where `Type::method` is a known template fn).
@@ -1639,18 +2418,75 @@ impl ParseVisitorMut for RewriteNamesVisitor<'_> {
                     *path = FnPath::Ident(Ident::new(&mangled, span));
                     type_args.clear();
                     const_args.clear();
-                } else if let FnPath::TypeMethod { ty, method, .. } = path {
+                } else if let FnPath::TypeMethod {
+                    ty,
+                    method,
+                    method_type_args,
+                    method_const_args,
+                    ..
+                } = path
+                {
                     // Then check for `StructTemplate::method(...)` calls
-                    // where `StructTemplate` is a known generic struct.
+                    // where `StructTemplate` is a known generic struct, and
+                    // for instantiated generic-method calls on concrete self
+                    // types (`Type::method::<T>(...)`).
                     let ty_name = ty.to_string();
                     if self.struct_templates.contains_key(&ty_name)
                         && (!type_args.is_empty() || !const_args.is_empty())
                     {
                         let mangled_struct = mangle_name(&ty_name, type_args, const_args)
                             .expect("mangle_name should not fail for concrete types");
-                        let mangled_fn = mangle(&[&mangled_struct, &method.to_string()]);
-                        let span = ty.span();
-                        *path = FnPath::Ident(Ident::new(&mangled_fn, span));
+                        if !method_type_args.is_empty() || !method_const_args.is_empty() {
+                            // `Struct::<f32>::method::<u32>(..)`: the
+                            // instance name folds the struct instance and
+                            // the method's own generic arguments, the same
+                            // components `instantiate_method` generates the
+                            // definition with.
+                            let mangled_fn = mangle_method_name(
+                                &mangled_struct,
+                                &method.to_string(),
+                                method_type_args,
+                                method_const_args,
+                            )
+                            .expect("mangle_type should not fail for concrete types");
+                            // Clear the borrowed fields before the path is
+                            // replaced: the method's arg vecs live inside
+                            // the path.
+                            let span = ty.span();
+                            method_type_args.clear();
+                            method_const_args.clear();
+                            *path = FnPath::Ident(Ident::new(&mangled_fn, span));
+                        } else {
+                            let mangled_fn = mangle(&[&mangled_struct, &method.to_string()]);
+                            let span = ty.span();
+                            *path = FnPath::Ident(Ident::new(&mangled_fn, span));
+                        }
+                        type_args.clear();
+                        const_args.clear();
+                    } else if !method_type_args.is_empty() || !method_const_args.is_empty() {
+                        // Generic method on a concrete self type,
+                        // instantiated by discovery: rewrite only when the
+                        // instantiation exists, so unknown heads fall
+                        // through untouched.
+                        let head_mangled = crate::parse::builtin_wgsl_type_name(&ty_name)
+                            .unwrap_or_else(|| ty_name.clone());
+                        let resolved = mangle_method_name(
+                            &head_mangled,
+                            &method.to_string(),
+                            method_type_args,
+                            method_const_args,
+                        );
+                        if let Ok(mangled_fn) = resolved {
+                            if self.reserved_names.contains(&mangled_fn) {
+                                // Clear the borrowed fields before the path
+                                // is replaced: the method's arg vecs live
+                                // inside the path.
+                                let span = ty.span();
+                                method_type_args.clear();
+                                method_const_args.clear();
+                                *path = FnPath::Ident(Ident::new(&mangled_fn, span));
+                            }
+                        }
                         type_args.clear();
                         const_args.clear();
                     }
@@ -1680,10 +2516,12 @@ fn rewrite_names_in_item(
     item: &mut Item,
     fn_templates: &BTreeMap<String, ItemFn>,
     struct_templates: &BTreeMap<String, ItemStruct>,
+    reserved_names: &BTreeSet<String>,
 ) {
     let mut v = RewriteNamesVisitor {
         fn_templates,
         struct_templates,
+        reserved_names,
     };
     let _ = v.visit_item(item);
 }
@@ -1698,6 +2536,7 @@ fn rewrite_names_in_item(
 struct CheckUnresolvedVisitor<'a> {
     templates: &'a BTreeMap<String, ItemFn>,
     struct_templates: &'a BTreeMap<String, ItemStruct>,
+    method_templates: &'a BTreeMap<(String, String), ItemFn>,
 }
 
 impl CheckUnresolvedVisitor<'_> {
@@ -1774,6 +2613,50 @@ impl ParseVisitorMut for CheckUnresolvedVisitor<'_> {
                 FnPath::TypeMethod { .. } => {}
             }
         }
+        // Bare calls to method-level generic templates (`Type::method(...)`
+        // with no turbofish) render the un-mangled name and fail WGSL
+        // validation far from the mistake — the same hard error as generic
+        // struct methods (wgsl-rs#237). Calls carrying method-segment
+        // turbofish are the opposite case (resolved by monomorphization) and
+        // are exempt here. QSelf forms are included: a bare
+        // `<Type>::method(...)` is equally unresolvable, since a QSelf path
+        // cannot carry the method's turbofish arguments either.
+        if let Expr::FnCall {
+            path:
+                FnPath::TypeMethod {
+                    ty,
+                    method,
+                    method_type_args,
+                    method_const_args,
+                    ..
+                },
+            type_args,
+            const_args,
+            ..
+        } = expr
+            && type_args.is_empty()
+            && const_args.is_empty()
+            && method_type_args.is_empty()
+            && method_const_args.is_empty()
+            && self
+                .method_templates
+                .contains_key(&(ty.to_string(), method.to_string()))
+        {
+            let ty_name = ty.to_string();
+            let method_name = method.to_string();
+            let template = &self.method_templates[&(ty_name.clone(), method_name.clone())];
+            let mut param_names: Vec<String> =
+                template.type_params.iter().map(|p| p.to_string()).collect();
+            param_names.extend(template.const_params.iter().map(|p| p.to_string()));
+            return Err(crate::parse::Error::unsupported(
+                ty.span(),
+                format!(
+                    "calling generic method '{ty_name}::{method_name}' requires generic \
+                     arguments, e.g., {ty_name}::<{}>::{method_name}(...)",
+                    param_names.join(", ")
+                ),
+            ));
+        }
         // `Type::CONST` associated-constant paths on a generic struct have
         // no turbofish slot, but without concrete type arguments the path
         // renders the un-mangled `Id_NONE` (wgsl-rs#237). Inside the
@@ -1813,10 +2696,12 @@ fn check_unresolved_generic_calls(
     item: &mut Item,
     templates: &BTreeMap<String, ItemFn>,
     struct_templates: &BTreeMap<String, ItemStruct>,
+    method_templates: &BTreeMap<(String, String), ItemFn>,
 ) -> Result<(), crate::parse::Error> {
     let mut v = CheckUnresolvedVisitor {
         templates,
         struct_templates,
+        method_templates,
     };
     v.visit_item(item)
 }
@@ -1838,6 +2723,9 @@ fn collect_cross_module_instantiations(
     module: &mut ItemMod,
     local_templates: &BTreeMap<String, ItemFn>,
     local_struct_templates: &BTreeMap<String, ItemStruct>,
+    local_method_templates: &BTreeMap<(String, String), ItemFn>,
+    local_impl_templates: &BTreeMap<String, Vec<ItemImpl>>,
+    local_reserved: &BTreeSet<String>,
 ) -> Result<Vec<CrossModuleInstantiation>, crate::parse::Error> {
     // Build the import path lookup: for each use statement, record the
     // paths so we can attribute unresolved calls to an imported module.
@@ -1866,6 +2754,9 @@ fn collect_cross_module_instantiations(
         let mut visitor = CrossModuleVisitor {
             local_templates,
             local_struct_templates,
+            local_method_templates,
+            local_impl_templates,
+            local_reserved,
             import_paths: &import_paths,
             out: &mut instantiations,
             seen: &mut seen_mangled,
@@ -1879,6 +2770,15 @@ fn collect_cross_module_instantiations(
 struct CrossModuleVisitor<'a> {
     local_templates: &'a BTreeMap<String, ItemFn>,
     local_struct_templates: &'a BTreeMap<String, ItemStruct>,
+    /// Method templates defined in this module — method-turbofish heads
+    /// resolving to these are local and are handled by same-module
+    /// monomorphization, never reported as cross-module.
+    local_method_templates: &'a BTreeMap<(String, String), ItemFn>,
+    local_impl_templates: &'a BTreeMap<String, Vec<ItemImpl>>,
+    /// Mangled names of everything concrete in this module, used to detect
+    /// turbofish calls on local non-generic methods (the right error), as
+    /// opposed to genuinely cross-module heads.
+    local_reserved: &'a BTreeSet<String>,
     import_paths: &'a [syn::Path],
     out: &'a mut Vec<CrossModuleInstantiation>,
     seen: &'a mut BTreeSet<String>,
@@ -1931,6 +2831,20 @@ impl ParseVisitorMut for CrossModuleVisitor<'_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), crate::parse::Error> {
+        if let Expr::FnCall {
+            path:
+                FnPath::TypeMethod {
+                    ty,
+                    method,
+                    method_type_args,
+                    method_const_args,
+                    ..
+                },
+            ..
+        } = expr
+        {
+            self.method_args_guard(ty, method, method_type_args, method_const_args)?;
+        }
         match expr {
             Expr::FnCall {
                 path,
@@ -2176,6 +3090,71 @@ impl ParseVisitorMut for CrossModuleVisitor<'_> {
     }
 }
 
+impl<'a> CrossModuleVisitor<'a> {
+    /// Cross-module generic method calls (`ImportedStruct::method::<T>(...)`)
+    /// cannot be instantiated: the consuming module never sees another
+    /// module's method templates at parse time. Local heads (struct
+    /// templates, known method templates, generic impl methods, `Self`) are
+    /// exempt — they are handled by the same-module machinery.
+    fn method_args_guard(
+        &self,
+        ty: &syn::Ident,
+        method: &syn::Ident,
+        method_type_args: &[Type],
+        method_const_args: &[ConstValue],
+    ) -> Result<(), crate::parse::Error> {
+        if method_type_args.is_empty() && method_const_args.is_empty() {
+            return Ok(());
+        }
+        let head = ty.to_string();
+        let head_mangled =
+            crate::parse::builtin_wgsl_type_name(&head).unwrap_or_else(|| head.clone());
+        let local = head_mangled == "Self"
+            || self.local_struct_templates.contains_key(&head)
+            || self
+                .local_method_templates
+                .contains_key(&(head_mangled.clone(), method.to_string()))
+            || self.local_impl_templates.get(&head).is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block.items.iter().any(|ii| {
+                        matches!(
+                            ii,
+                            crate::parse::ImplItem::Fn(f)
+                                if f.ident == *method
+                                    && (!f.type_params.is_empty()
+                                        || !f.const_params.is_empty())
+                        )
+                    })
+                })
+            });
+        if local {
+            return Ok(());
+        }
+        let combined = mangle(&[&head_mangled, &method.to_string()]);
+        if self.local_reserved.contains(&combined) {
+            // A concrete method with this name exists locally but does not
+            // take generic arguments.
+            return Err(crate::parse::Error::unsupported(
+                ty.span(),
+                format!(
+                    "'{head_mangled}::{}' is not a method with generic parameters, but was called \
+                     with generic arguments",
+                    method
+                ),
+            ));
+        }
+        Err(crate::parse::Error::unsupported(
+            ty.span(),
+            format!(
+                "calling generic method '{head_mangled}::{}' across modules is not yet supported; \
+                 method templates are instantiated at macro expansion time in their defining \
+                 module",
+                method
+            ),
+        ))
+    }
+}
+
 // ===== Template dependency scanning =====
 //
 // Scans a generic function's body for turbofish calls to other generic
@@ -2378,6 +3357,35 @@ fn mangle_name(
     }
     for s in &mangled_consts {
         components.push(s.clone());
+    }
+    let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
+    Ok(mangle(&str_components))
+}
+
+/// Mangle a generic-method instantiation name:
+/// `mangle([self_type, method, arg1_mangled, arg2_mangled, ...])`. The
+/// `[self_type, method]` prefix mirrors how non-generic impl methods are
+/// mangled (`mangle(&[instance_type, method])`), with the method's own
+/// generic arguments appended as opaque components — the same components
+/// [`mangle_name`] would treat `base` as if called with
+/// `base = mangle(&[self_type, method])`. Sharing this helper between
+/// [`MonoCtx::instantiate_method`] (generated definitions) and
+/// [`RewriteNamesVisitor`] (rewritten call sites) is what keeps the two
+/// names identical.
+fn mangle_method_name(
+    mangled_self: &str,
+    method: &str,
+    type_args: &[Type],
+    const_args: &[ConstValue],
+) -> Result<String, crate::parse::Error> {
+    let mut components: Vec<String> = Vec::with_capacity(2 + type_args.len() + const_args.len());
+    components.push(mangled_self.to_string());
+    components.push(method.to_string());
+    for ty in type_args {
+        components.push(mangle_type(ty)?);
+    }
+    for value in const_args {
+        components.push(mangle_const_value(*value));
     }
     let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
     Ok(mangle(&str_components))
@@ -3172,6 +4180,389 @@ mod test {
         // Should only generate one identity_f32, not two
         let count = wgsl.matches("fn identity_f32(").count();
         assert_eq!(count, 1, "Expected exactly 1 identity_f32, got {count}");
+    }
+
+    #[test]
+    fn method_template_removed_output_keeps_siblings() {
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct MyStruct { pub v: f32 }
+
+                impl MyStruct {
+                    pub fn scale(x: f32) -> f32 { x }
+
+                    pub fn identity<T>(x: T) -> T { x }
+                }
+            }
+        };
+        let wgsl = mono_wgsl(input);
+        assert!(
+            wgsl.contains("fn MyStruct_scale("),
+            "Concrete sibling method must survive, got:\n{wgsl}"
+        );
+        assert!(
+            !wgsl.contains("identity"),
+            "Method template must be removed until instantiated, got:\n{wgsl}"
+        );
+        assert!(
+            !wgsl.contains("TypeParam"),
+            "No TypeParam must reach rendered WGSL, got:\n{wgsl}"
+        );
+    }
+
+    #[test]
+    fn method_template_bare_call_is_error() {
+        // A bare call to a generic method renders the un-mangled name that
+        // fails WGSL validation far from the mistake — same rule as generic
+        // struct methods (wgsl-rs#237).
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct MyStruct { pub v: f32 }
+
+                impl MyStruct {
+                    pub fn identity<T>(x: T) -> T { x }
+                }
+
+                pub fn caller(x: f32) -> f32 {
+                    MyStruct::identity(x)
+                }
+            }
+        };
+        let err = mono_err(input);
+        assert!(
+            err.contains("calling generic method 'MyStruct::identity' requires generic arguments"),
+            "Expected the missing-turbofish method-call error, got: {err}"
+        );
+        assert!(
+            err.contains("MyStruct::<T>::identity(...)"),
+            "Expected the error hint to name the turbofish spelling, got: {err}"
+        );
+    }
+
+    #[test]
+    fn method_template_duplicate_name_is_error() {
+        // Two impl blocks on the same type both defining a generic method
+        // with the same name would emit colliding specializations.
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct MyStruct { pub v: f32 }
+
+                impl MyStruct {
+                    pub fn identity<T>(x: T) -> T { x }
+                }
+
+                impl MyStruct {
+                    pub fn identity<U>(y: U) -> U { y }
+                }
+            }
+        };
+        let err = mono_err(input);
+        assert!(
+            err.contains("duplicate generic method"),
+            "Expected the duplicate generic-method error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn method_template_instantiates_from_turbofish_call() {
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct Counter { pub n: u32 }
+
+                impl Counter {
+                    pub fn add<U>(x: U, y: U) -> U { x + y }
+                }
+
+                pub fn caller() -> u32 {
+                    Counter::add::<u32>(1u32, 2u32)
+                }
+            }
+        };
+        let wgsl = mono_wgsl(input);
+        assert!(
+            wgsl.contains("fn Counter_add_u32("),
+            "Expected the instantiated method fn, got:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains("Counter_add_u32(1u, 2u)"),
+            "Expected the rewritten call site, got:\n{wgsl}"
+        );
+        assert!(
+            !wgsl.contains("add::<"),
+            "No method turbofish may survive to WGSL, got:\n{wgsl}"
+        );
+    }
+
+    #[test]
+    fn method_template_instantiation_dedups() {
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct Counter { pub n: u32 }
+
+                impl Counter {
+                    pub fn add<U>(x: U, y: U) -> U { x + y }
+                }
+
+                pub fn caller() -> u32 {
+                    let a = Counter::add::<u32>(1u32, 2u32);
+                    let b = Counter::add::<u32>(3u32, 4u32);
+                    let c = Counter::add::<i32>(1, 2);
+                    a + b + c
+                }
+            }
+        };
+        let wgsl = mono_wgsl(input);
+        let u32_count = wgsl.matches("fn Counter_add_u32(").count();
+        assert_eq!(
+            u32_count, 1,
+            "Expected exactly 1 Counter_add_u32, got {u32_count}"
+        );
+        assert!(
+            wgsl.contains("fn Counter_add_i32("),
+            "Expected the second instantiation, got:\n{wgsl}"
+        );
+    }
+
+    #[test]
+    fn generic_impl_method_with_self_instantiates() {
+        // The crabslab shape from the bead: `{impl<T> MyStruct<T> {
+        // fn my_func<X: Copy>(data: Self) -> X }}`. Struct-level subs
+        // (T, Self) and method-level subs (X) are applied together.
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct Wrapper<T> { pub v: T }
+
+                impl<T> Wrapper<T> {
+                    pub fn unwrap_or<X>(data: Self, x: X) -> X { x }
+                }
+
+                pub fn caller() -> u32 {
+                    let w = Wrapper::<f32> { v: 1.0 };
+                    Wrapper::<f32>::unwrap_or::<u32>(w, 1u32)
+                }
+            }
+        };
+        let wgsl = mono_wgsl(input);
+        assert!(
+            wgsl.contains("struct Wrapper_f32"),
+            "Expected the instantiated struct, got:\n{wgsl}"
+        );
+        // mangle(["Wrapper_f32", "unwrap_or", "u32"]) escapes the
+        // underscore-containing components.
+        assert!(
+            wgsl.contains("_1Wrapper_f32__1unwrap_or_u32("),
+            "Expected the instantiated method fn with the instance prefix, got:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains("(data: Wrapper_f32, x: u32)"),
+            "Expected `Self` to resolve to the struct instance in the signature, got:\n{wgsl}"
+        );
+        assert!(
+            !wgsl.contains("TypeParam"),
+            "No TypeParam may reach rendered WGSL, got:\n{wgsl}"
+        );
+    }
+
+    #[test]
+    fn generic_impl_method_missing_method_turbofish_is_error() {
+        // Struct args present but the method turbofish forgotten: loud
+        // error at macro time, never an un-mangled identifier (wgsl-rs#237
+        // pattern).
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct Wrapper<T> { pub v: T }
+
+                impl<T> Wrapper<T> {
+                    pub fn unwrap_or<X>(data: Self, x: X) -> X { x }
+                }
+
+                pub fn caller(w: Wrapper<f32>) -> u32 {
+                    Wrapper::<f32>::unwrap_or(w, 1u32)
+                }
+            }
+        };
+        let err = mono_err(input);
+        assert!(
+            err.contains("calling generic method 'Wrapper::unwrap_or' requires generic arguments"),
+            "Expected the missing method-turbofish error, got: {err}"
+        );
+        assert!(
+            err.contains("Wrapper::<T>::unwrap_or::<...>(...)"),
+            "Expected the error hint to name the turbofish spelling, got: {err}"
+        );
+    }
+
+    #[test]
+    fn generic_method_turbofish_on_non_generic_method_is_error() {
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct Counter { pub n: u32 }
+
+                impl Counter {
+                    pub fn bump(x: u32) -> u32 { x }
+                }
+
+                pub fn caller() -> u32 {
+                    Counter::bump::<u32>(1u32)
+                }
+            }
+        };
+        let err = mono_err(input);
+        assert!(
+            err.contains("'Counter::bump' is not a method with generic parameters"),
+            "Expected the non-generic-method error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn method_template_call_with_template_params_inside_template_is_fenced() {
+        // A generic method called from a template body with the enclosing
+        // template's parameters would need *runtime* method instantiation,
+        // which does not exist: loud fence, not broken WGSL.
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct Counter { pub n: u32 }
+
+                impl Counter {
+                    pub fn add<U>(x: U, y: U) -> U { x + y }
+                }
+
+                pub fn go<T>(x: T, y: T) -> T {
+                    Counter::add::<T>(x, y)
+                }
+
+                pub fn caller() -> u32 {
+                    go::<u32>(1u32, 2u32)
+                }
+            }
+        };
+        let err = mono_err(input);
+        assert!(
+            err.contains("inside a template body is not yet supported"),
+            "Expected the shipped-template fence, got: {err}"
+        );
+        assert!(
+            err.contains("'Counter::add'"),
+            "Expected the fence to name the offending method, got: {err}"
+        );
+    }
+
+    #[test]
+    fn method_template_concrete_call_inside_template_instantiates() {
+        // A CONCRETE method-turbofish call inside a template body is
+        // resolved at shipping time: instantiated eagerly and the call site
+        // rewritten, so the template stays routable.
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct Counter { pub n: u32 }
+
+                impl Counter {
+                    pub fn add<U>(x: U, y: U) -> U { x + y }
+                }
+
+                pub fn go<T>(x: T) -> T {
+                    Counter::add::<u32>(x, x);
+                    x
+                }
+
+                pub fn caller() -> u32 {
+                    go::<u32>(1u32) + go::<i32>(2)
+                }
+            }
+        };
+        let wgsl = mono_wgsl(input);
+        assert!(
+            wgsl.contains("fn Counter_add_u32("),
+            "Expected the eagerly instantiated method, got:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains("Counter_add_u32("),
+            "Expected the rewritten call site(s), got:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains("fn go_u32(") || wgsl.contains("fn go_i32("),
+            "Expected the enclosing template instances, got:\n{wgsl}"
+        );
+    }
+
+    #[test]
+    fn method_template_macro_args_get_substituted() {
+        // Statement macros carry opaque argument strings; the instantiated
+        // method's macro arguments must receive the concrete type so
+        // extensions lowering the macro (crabslab's `slab_read!`) see the
+        // substituted spelling.
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct Counter { pub n: u32 }
+
+                impl Counter {
+                    pub fn read<T>(x: u32) -> u32 {
+                        ext_read!(T, x);
+                        x
+                    }
+                }
+
+                pub fn caller() -> u32 {
+                    Counter::read::<f32>(1u32)
+                }
+            }
+        };
+        let mut module = ItemMod::try_from(&input).unwrap();
+        super::run(&mut module).unwrap();
+        let mut found = None;
+        for item in &module.content {
+            if let Item::Fn(f) = item
+                && f.ident == "Counter_read_f32"
+            {
+                for stmt in &f.block.stmt {
+                    if let crate::parse::Stmt::Macro { name, args, .. } = stmt {
+                        assert_eq!(name, "ext_read");
+                        assert!(
+                            args.contains("f32"),
+                            "expected the macro args to receive the instantiated type, got: {args}"
+                        );
+                        assert!(
+                            !args.contains("T,"),
+                            "expected the type parameter to be substituted away, got: {args}"
+                        );
+                        found = Some(args.clone());
+                    }
+                }
+            }
+        }
+        assert!(
+            found.is_some(),
+            "expected the instantiated Counter_read_f32 fn carrying its macro statement"
+        );
+    }
+
+    #[test]
+    fn method_template_call_via_underscored_type_escapes() {
+        // An impl on a type with an underscore escapes through the bijective
+        // mangler on both the definition and the call site.
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct My_Box { pub n: u32 }
+
+                impl My_Box {
+                    pub fn get<U>(x: U) -> U { x }
+                }
+
+                pub fn caller() -> u32 {
+                    My_Box::get::<u32>(1u32)
+                }
+            }
+        };
+        let wgsl = mono_wgsl(input);
+        // mangle(["My_Box", "get", "u32"]) -> "_1My_Box_get_u32".
+        assert!(
+            wgsl.contains("fn _1My_Box_get_u32("),
+            "Expected the escaped instantiation, got:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains("_1My_Box_get_u32(1"),
+            "Expected the escaped rewritten call site, got:\n{wgsl}"
+        );
     }
 
     #[test]

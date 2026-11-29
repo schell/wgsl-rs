@@ -62,6 +62,12 @@ pub struct MonoResult {
     /// Template macros to generate for generic functions defined in this
     /// module.
     pub template_macros: Vec<TemplateMacro>,
+    /// Names this module's macro-time monomorphizer emitted, each with
+    /// the template that produced it. Emitted into
+    /// `Source::compiled_instances` so runtime assembly can tell the
+    /// legitimate "already compiled here" instantiation dedup from a
+    /// coincidental name collision with an unrelated item (wgsl-rs#5).
+    pub compiled_instances: Vec<(String, String)>,
 }
 
 /// Information needed to emit a generic template's IR constructor.
@@ -235,6 +241,7 @@ pub fn run(module: &mut ItemMod) -> Result<MonoResult, crate::parse::Error> {
     Ok(MonoResult {
         cross_module_instantiations,
         template_macros,
+        compiled_instances: ctx.compiled_instances,
     })
 }
 
@@ -326,6 +333,9 @@ struct MonoCtx {
     /// Reserved function names (from non-generic items) for collision
     /// detection.
     reserved_names: BTreeSet<String>,
+    /// Names emitted by this pass, each `(emitted_name, template_name)`,
+    /// recorded as `MonoResult::compiled_instances` (wgsl-rs#5).
+    compiled_instances: Vec<(String, String)>,
 }
 
 /// A request to instantiate a generic struct with specific types.
@@ -556,6 +566,7 @@ impl MonoCtx {
             generated: Vec::new(),
             reserved_names,
             method_templates,
+            compiled_instances: Vec::new(),
         })
     }
 
@@ -890,6 +901,11 @@ impl MonoCtx {
         self.visit_fn(&mut mono_fn)?;
 
         self.generated.push(Item::Fn(Box::new(mono_fn)));
+        // Provenance for the runtime dedup (wgsl-rs#5): this item is the
+        // compiled instantiation of the fn template with the request's
+        // args.
+        self.compiled_instances
+            .push((mangled_name, request.key.fn_name));
         Ok(())
     }
 
@@ -1064,6 +1080,10 @@ impl MonoCtx {
         self.visit_fn(&mut mono_fn)?;
 
         self.generated.push(Item::Fn(Box::new(mono_fn)));
+        // Provenance (wgsl-rs#5): method instances record their mangled
+        // self type — the struct instance whose template family the
+        // method belongs to.
+        self.compiled_instances.push((full_name, mangled_self));
         Ok(())
     }
 
@@ -1126,6 +1146,11 @@ impl MonoCtx {
 
         // Also instantiate all associated generic impl blocks
         let original_name = request.key.fn_name.clone();
+        // Provenance (wgsl-rs#5): this struct instance (and every impl
+        // member emitted below) is a compiled instantiation of this
+        // struct template.
+        self.compiled_instances
+            .push((mangled_name.clone(), original_name.clone()));
         if let Some(impl_blocks) = self.impl_templates.get(&original_name).cloned() {
             for impl_template in &impl_blocks {
                 // Build substitution maps for the impl block's params
@@ -1233,6 +1258,8 @@ impl MonoCtx {
                             self.visit_fn(&mut mono_fn)?;
 
                             self.generated.push(Item::Fn(Box::new(mono_fn)));
+                            self.compiled_instances
+                                .push((method_mangled_name, original_name.clone()));
                         }
                         crate::parse::ImplItem::Const(c) => {
                             let const_mangled_name = mangle(&[&mangled_name, &c.ident.to_string()]);
@@ -1397,6 +1424,8 @@ impl MonoCtx {
                     self.visit_fn(&mut mono_fn)?;
 
                     self.generated.push(Item::Fn(Box::new(mono_fn)));
+                    self.compiled_instances
+                        .push((method_mangled_name.clone(), mangled_self.clone()));
                 }
                 crate::parse::ImplItem::Const(c) => {
                     let const_mangled_name = mangle(&[&mangled_self, &c.ident.to_string()]);
@@ -4077,6 +4106,59 @@ mod test {
             Ok(_) => panic!("expected an error from monomorphization, got Ok"),
             Err(e) => format!("{e}"),
         }
+    }
+
+    #[test]
+    fn compiled_instances_record_provenance() {
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub struct Pair<T> {
+                    pub a: T,
+                    pub b: T,
+                }
+
+                impl<T: Copy> Pair<T> {
+                    pub fn first(s: Self) -> T {
+                        s.a
+                    }
+                    pub fn my_func<X: Copy>(data: Self, x: X) -> X {
+                        x
+                    }
+                }
+
+                pub fn identity<T>(x: T) -> T {
+                    x
+                }
+
+                pub fn calls() -> u32 {
+                    identity::<f32>(1.0);
+                    let p = Pair::<f32> { a: 1.0, b: 2.0 };
+                    Pair::<f32>::my_func::<u32>(p, 7u32)
+                }
+            }
+        };
+        let mut wgsl_module = ItemMod::try_from(&input).unwrap();
+        let result = super::run(&mut wgsl_module).unwrap();
+        let records = result.compiled_instances;
+        assert!(
+            records.contains(&("identity_f32".to_string(), "identity".to_string())),
+            "fn template instance record missing, got: {records:?}"
+        );
+        assert!(
+            records.contains(&("Pair_f32".to_string(), "Pair".to_string())),
+            "struct instance record missing, got: {records:?}"
+        );
+        assert!(
+            records.contains(&("_1Pair_f32_first".to_string(), "Pair".to_string())),
+            "struct impl member record missing, got: {records:?}"
+        );
+        assert!(
+            records.contains(&(
+                "_1Pair_f32__1my_func_u32".to_string(),
+                "Pair_f32".to_string()
+            )),
+            "method instance record missing, got: {records:?}"
+        );
     }
 
     #[test]

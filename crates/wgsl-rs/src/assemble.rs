@@ -32,7 +32,8 @@
 use std::collections::HashSet;
 
 use crate::{
-    Source, SourceError, build_instance_items, collect_template_names, ir, resolve_template,
+    EmittedNames, EmittedProvenance, Source, SourceError, build_instance_items,
+    collect_template_names, ir, resolve_template,
 };
 
 impl Source {
@@ -63,8 +64,9 @@ impl Source {
         visited.insert(self.id);
         let mut seen: HashSet<(u64, String, Vec<String>, Vec<String>)> = HashSet::new();
         // Top-level struct and function names actually emitted by
-        // assembled source chunks, for the instance cross-chunk dedup.
-        let mut emitted_names: HashSet<String> = HashSet::new();
+        // assembled source chunks, for the instance cross-chunk dedup,
+        // with their provenance.
+        let mut emitted_names = EmittedNames::new();
         let mut items: Vec<ir::Item> = Vec::new();
         collect_ir_items(
             self,
@@ -88,7 +90,7 @@ fn collect_ir_items<'a>(
     source: &'a Source,
     visited: &mut HashSet<u64>,
     seen: &mut HashSet<(u64, String, Vec<String>, Vec<String>)>,
-    emitted_names: &mut HashSet<String>,
+    emitted_names: &mut EmittedNames,
     out: &mut Vec<ir::Item>,
 ) -> Result<(), SourceError<'a>> {
     // Imports first (depth-first, deduplicated by source id).
@@ -133,14 +135,35 @@ fn collect_ir_items<'a>(
     // Record this chunk's top-level definitions so later instance
     // chunks can deduplicate against them: a provider's own
     // compile-time monomorphization may already contain the very
-    // instantiation a consumer requests.
+    // instantiation a consumer requests. Provenance (wgsl-rs#5) mirrors
+    // the text path: compiled-instance names carry their template,
+    // authored names are plain, and the first chunk's record wins.
+    for record in source.compiled_instances {
+        emitted_names
+            .entry(record.name.to_string())
+            .or_insert_with(|| {
+                vec![EmittedProvenance::Compiled {
+                    source_id: source.id,
+                    template_name: record.template_name.to_string(),
+                    source_name: source.name.to_string(),
+                }]
+            });
+    }
     for item in &ir_module.items {
         match item {
             ir::Item::Struct(s) => {
-                emitted_names.insert(s.name.to_string());
+                emitted_names.entry(s.name.to_string()).or_insert_with(|| {
+                    vec![EmittedProvenance::Authored {
+                        source_name: source.name.to_string(),
+                    }]
+                });
             }
             ir::Item::Fn(f) => {
-                emitted_names.insert(f.name.to_string());
+                emitted_names.entry(f.name.to_string()).or_insert_with(|| {
+                    vec![EmittedProvenance::Authored {
+                        source_name: source.name.to_string(),
+                    }]
+                });
             }
             _ => {}
         }
@@ -190,7 +213,7 @@ fn collect_ir_instantiation<'a>(
     type_args: &[ir::Type],
     const_args: &[ir::ConstValue],
     seen: &mut HashSet<(u64, String, Vec<String>, Vec<String>)>,
-    emitted_names: &mut HashSet<String>,
+    emitted_names: &mut EmittedNames,
     out: &mut Vec<ir::Item>,
 ) -> Result<(), SourceError<'a>> {
     let (source, template) = resolve_template(sources, template_name, mangled_type_args)?;
@@ -242,19 +265,68 @@ fn collect_ir_instantiation<'a>(
         mangled_const_args,
     );
 
-    // Cross-chunk dedup, mirroring the text path: the provider's own
-    // source chunk may already contain this very instantiation —
-    // compile-time monomorphization emits concrete items into the
-    // provider's IR, and appending the runtime instance again would
-    // double-define the struct (or fn). The check is against names
-    // *emitted by assembled chunks* (`emitted_names`), not against the
-    // whole item list.
-    let already_emitted = items.iter().find_map(|item| match item {
-        ir::Item::Struct(s) => Some(emitted_names.contains(&s.name)),
-        ir::Item::Fn(f) => Some(emitted_names.contains(f.name.as_ref())),
-        _ => None,
-    });
-    if already_emitted == Some(true) {
+    // Cross-chunk dedup with provenance, mirroring the text path
+    // (wgsl-rs#5): the provider's own source chunk may already contain
+    // this very instantiation — its macro-time monomorphizer compiled
+    // it (recorded in `Source::compiled_instances`) — and appending the
+    // runtime instance again would double-define the struct (or fn).
+    // The check is against names *emitted by assembled chunks*
+    // (`emitted_names`), not against the whole item list.
+    //
+    // Name equality alone cannot tell that provenance from a
+    // coincidental match, so the verdict is provenance-based: every
+    // checkable item must have been compiled by exactly this template
+    // in exactly this source's chunk to skip the chunk silently; any
+    // colliding authored (or differently-compiled) definition is a
+    // loud error instead, because skipping would retarget the
+    // rewritten call at the wrong body.
+    let mut already_emitted = true;
+    let mut any_colliding: Option<(String, String)> = None;
+    for item in &items {
+        let name = match item {
+            ir::Item::Struct(s) => s.name.as_str(),
+            ir::Item::Fn(f) => f.name.as_ref(),
+            _ => continue,
+        };
+        match emitted_names.get(name) {
+            Some(entries) => {
+                let legit = entries.len() == 1
+                    && matches!(
+                        &entries[0],
+                        EmittedProvenance::Compiled {
+                            source_id,
+                            template_name: compiled_template,
+                            ..
+                        } if *source_id == source.id
+                            && compiled_template.as_str() == template.name
+                    );
+                if legit {
+                    continue;
+                }
+                let colliding_source = entries
+                    .first()
+                    .map(|e| match e {
+                        EmittedProvenance::Authored { source_name, .. } => source_name.clone(),
+                        EmittedProvenance::Compiled { source_name, .. } => source_name.clone(),
+                    })
+                    .unwrap_or_else(|| source.name.to_string());
+                if any_colliding.is_none() {
+                    any_colliding = Some((name.to_string(), colliding_source));
+                }
+            }
+            None => already_emitted = false,
+        }
+    }
+    if let Some((item_name, colliding_source_name)) = any_colliding {
+        return Err(SourceError::CollidingInstance {
+            source_name: source.name.to_string(),
+            template_name: template_name.to_string(),
+            mangled_type_args: mangled_type_args.to_vec(),
+            item_name,
+            colliding_source_name,
+        });
+    }
+    if already_emitted {
         return Ok(());
     }
 

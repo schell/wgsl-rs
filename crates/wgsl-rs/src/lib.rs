@@ -164,7 +164,70 @@ pub struct Source {
     /// `wgsl_rs::linkage::Type<Is = ...>` constraints to check at
     /// compile time that every parameter has been bound.
     pub module_type_params: &'static [&'static str],
+
+    /// Names the macro-time monomorphizer compiled while building this
+    /// source's IR, each paired with the template that produced it
+    /// (wgsl-rs#5).
+    ///
+    /// Cross-source assembly deduplicates a requested instantiation
+    /// against these: when the defining chunk already contains the very
+    /// instance the consumer requests (its own compile-time
+    /// monomorphization emitted it), the runtime instance is skipped
+    /// silently. When the matching name was authored directly instead,
+    /// the coincidence would silently retarget the rewritten call at
+    /// the wrong definition, so assembly errors loudly instead.
+    pub compiled_instances: &'static [CompiledInstanceName],
 }
+
+/// One recorded macro-time monomorphization result (wgsl-rs#5): the
+/// WGSL name the monomorphizer emitted and the template that produced
+/// it.
+///
+/// Emitted by the `#[wgsl]` macro into [`Source::compiled_instances`];
+/// source assembly uses the provenance to distinguish the legitimate
+/// "the provider already compiled this instantiation" dedup from a
+/// coincidental name collision with an unrelated item.
+#[derive(Clone, Copy, Debug)]
+pub struct CompiledInstanceName {
+    /// The emitted WGSL name (e.g. `foo_true` for `fn foo::<true>()`).
+    pub name: &'static str,
+    /// The defining template's name (e.g. `foo`). Method instances
+    /// record the method's mangled self type.
+    pub template_name: &'static str,
+}
+
+/// Provenance for a WGSL name already emitted by an assembled source
+/// chunk (wgsl-rs#5).
+///
+/// A runtime template instantiation is deduplicated silently only when
+/// every name it would emit was [`Compiled`](EmittedProvenance::Compiled)
+/// by the very same template in the very same chunk; any other match is
+/// a coincidental collision and errors loudly.
+#[derive(Clone, Debug)]
+pub(crate) enum EmittedProvenance {
+    /// The chunk authored this item directly: any resemblance of its
+    /// name to an instantiation is coincidence.
+    Authored {
+        /// The chunk's source name, for error messages.
+        source_name: String,
+    },
+    /// The chunk's macro-time monomorphizer compiled this
+    /// instantiation of the named template (recorded in
+    /// [`Source::compiled_instances`]).
+    Compiled {
+        /// The chunk's source id.
+        source_id: u64,
+        /// The template that produced the instance.
+        template_name: String,
+        /// The chunk's source name, for error messages.
+        source_name: String,
+    },
+}
+
+/// Names already emitted by assembled chunks, each with every recorded
+/// provenance (the same name can surface from several chunks; a
+/// single-`Compiled`-entry match is the only silent-dedup case).
+pub(crate) type EmittedNames = HashMap<String, Vec<EmittedProvenance>>;
 
 /// One entry of the named re-export alias table: a
 /// `pub use path::item;` statement (wgsl-rs#114).
@@ -275,8 +338,9 @@ impl Source {
         let mut needs_tier1 = false;
         let mut imports = ir::TypeImports::default();
         // Top-level struct and function names actually emitted by
-        // rendered source chunks (see `instantiate_template_into`).
-        let mut emitted_names: HashSet<String> = HashSet::new();
+        // rendered source chunks (see `instantiate_template_into`),
+        // with their provenance.
+        let mut emitted_names = EmittedNames::new();
         self.collect(
             &mut out,
             &mut visited_sources,
@@ -323,7 +387,7 @@ impl Source {
         subst: Option<&HashMap<String, ir::Type>>,
         needs_tier1: &mut bool,
         imports: &mut ir::TypeImports,
-        emitted_names: &mut HashSet<String>,
+        emitted_names: &mut EmittedNames,
     ) -> Result<(), SourceError<'_>> {
         // 1. Imports first (depth-first, deduplicated by source ID).
         for m in self.imports {
@@ -402,14 +466,39 @@ impl Source {
         // Record this chunk's top-level definitions so later instance
         // chunks can deduplicate against them: a provider's own
         // compile-time monomorphization may already contain the very
-        // instantiation a consumer requests.
+        // instantiation a consumer requests. Provenance (wgsl-rs#5):
+        // names the chunk's macro recorded as compiled instances carry
+        // their template; every other emitted name is authored, and a
+        // runtime instantiation colliding with an authored name errors
+        // instead of silently skipping. `or_insert_with` keeps the
+        // first chunk's provenance when the same name appears in
+        // several chunks — the coincidental case that must stay loud.
+        for record in self.compiled_instances {
+            emitted_names
+                .entry(record.name.to_string())
+                .or_insert_with(|| {
+                    vec![EmittedProvenance::Compiled {
+                        source_id: self.id,
+                        template_name: record.template_name.to_string(),
+                        source_name: self.name.to_string(),
+                    }]
+                });
+        }
         for item in &ir_module.items {
             match item {
                 ir::Item::Struct(s) => {
-                    emitted_names.insert(s.name.to_string());
+                    emitted_names.entry(s.name.to_string()).or_insert_with(|| {
+                        vec![EmittedProvenance::Authored {
+                            source_name: self.name.to_string(),
+                        }]
+                    });
                 }
                 ir::Item::Fn(f) => {
-                    emitted_names.insert(f.name.to_string());
+                    emitted_names.entry(f.name.to_string()).or_insert_with(|| {
+                        vec![EmittedProvenance::Authored {
+                            source_name: self.name.to_string(),
+                        }]
+                    });
                 }
                 _ => {}
             }
@@ -578,7 +667,7 @@ fn instantiate_template_into<'a>(
     seen: &mut HashSet<(u64, String, Vec<String>, Vec<String>)>,
     needs_tier1: &mut bool,
     imports: &mut ir::TypeImports,
-    emitted_names: &mut HashSet<String>,
+    emitted_names: &mut EmittedNames,
 ) -> Result<(), SourceError<'a>> {
     let (source, template) = resolve_template(sources, template_name, mangled_type_args)?;
 
@@ -631,20 +720,69 @@ fn instantiate_template_into<'a>(
         mangled_const_args,
     );
 
-    // Cross-chunk dedup: the provider's own source chunk may already
-    // contain this very instantiation — compile-time monomorphization
-    // emits concrete items into the provider's IR, and rendering the
-    // runtime instance again would double-define the struct (or fn).
-    // The content is identical, so the whole chunk is skipped. The
-    // check is against names *emitted by rendered chunks*
-    // (`emitted_names`), not against `imports`, which is deliberately
-    // pre-seeded with instance types before this chunk renders.
-    let already_emitted = items.iter().find_map(|item| match item {
-        ir::Item::Struct(s) => Some(emitted_names.contains(&s.name)),
-        ir::Item::Fn(f) => Some(emitted_names.contains(f.name.as_ref())),
-        _ => None,
-    });
-    if already_emitted == Some(true) {
+    // Cross-chunk dedup with provenance (wgsl-rs#5): the provider's own
+    // source chunk may already contain this very instantiation — its
+    // macro-time monomorphizer compiled it (recorded in
+    // `Source::compiled_instances`), and rendering the runtime instance
+    // again would double-define the struct (or fn). The check is
+    // against names *emitted by rendered chunks* (`emitted_names`),
+    // not against `imports`, which is deliberately pre-seeded with
+    // instance types before this chunk renders.
+    //
+    // Name equality alone cannot tell that provenance from a
+    // coincidental match, so the verdict is provenance-based: every
+    // checkable item must have been compiled by exactly this template
+    // in exactly this source's chunk to skip the chunk silently; any
+    // colliding authored (or differently-compiled) definition is a
+    // loud error instead, because skipping would retarget the
+    // rewritten call at the wrong body.
+    let mut already_emitted = true;
+    let mut any_colliding: Option<(String, String)> = None;
+    for item in &items {
+        let name = match item {
+            ir::Item::Struct(s) => s.name.as_str(),
+            ir::Item::Fn(f) => f.name.as_ref(),
+            _ => continue,
+        };
+        match emitted_names.get(name) {
+            Some(entries) => {
+                let legit = entries.len() == 1
+                    && matches!(
+                        &entries[0],
+                        EmittedProvenance::Compiled {
+                            source_id,
+                            template_name: compiled_template,
+                            ..
+                        } if *source_id == source.id
+                            && compiled_template.as_str() == template.name
+                    );
+                if legit {
+                    continue;
+                }
+                let colliding_source = entries
+                    .first()
+                    .map(|e| match e {
+                        EmittedProvenance::Authored { source_name, .. } => source_name.clone(),
+                        EmittedProvenance::Compiled { source_name, .. } => source_name.clone(),
+                    })
+                    .unwrap_or_else(|| source.name.to_string());
+                if any_colliding.is_none() {
+                    any_colliding = Some((name.to_string(), colliding_source));
+                }
+            }
+            None => already_emitted = false,
+        }
+    }
+    if let Some((item_name, colliding_source_name)) = any_colliding {
+        return Err(SourceError::CollidingInstance {
+            source_name: source.name.to_string(),
+            template_name: template_name.to_string(),
+            mangled_type_args: mangled_type_args.to_vec(),
+            item_name,
+            colliding_source_name,
+        });
+    }
+    if already_emitted {
         return Ok(());
     }
 
@@ -2707,6 +2845,7 @@ mod test {
             templates: &A_TEMPLATES,
             instantiations: &EMPTY_INSTS,
             module_type_params: &EMPTY_TYPE_PARAMS,
+            compiled_instances: &[],
         };
         static MOD_B: Source = Source {
             id: 1,
@@ -2718,6 +2857,7 @@ mod test {
             templates: &B_TEMPLATES,
             instantiations: &EMPTY_INSTS,
             module_type_params: &EMPTY_TYPE_PARAMS,
+            compiled_instances: &[],
         };
         static ROOT_INSTS: [TemplateInstantiation; 1] = [TemplateInstantiation {
             modules: &[&MOD_A, &MOD_B],
@@ -2737,6 +2877,7 @@ mod test {
             templates: &[],
             instantiations: &ROOT_INSTS,
             module_type_params: &EMPTY_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         let err = ROOT.wgsl_source().unwrap_err();
@@ -2841,6 +2982,7 @@ mod test {
             templates: &ID_TEMPLATES,
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         // Identical content to DEFS (same id): the same defining module
@@ -2855,6 +2997,7 @@ mod test {
             templates: &ID_TEMPLATES,
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         // A distinct defining module that happens to define a template
@@ -2869,6 +3012,7 @@ mod test {
             templates: &ID_TEMPLATES,
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         /// The single re-export hop: an empty registry, one pub re-export.
@@ -2882,6 +3026,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         /// A second hop re-exporting the prelude.
@@ -2895,6 +3040,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         /// Two re-exporters of the *same* defining module (diamond).
@@ -2908,6 +3054,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
         static HOP_B: Source = Source {
             id: 104,
@@ -2919,6 +3066,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         /// Two re-exporters of *distinct* defining modules.
@@ -2932,6 +3080,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
         static PATH_B: Source = Source {
             id: 108,
@@ -2943,6 +3092,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         /// A mixed-visibility cycle: `cyc_b` publicly re-exports `cyc_a`
@@ -2959,6 +3109,7 @@ mod test {
             templates: &ID_TEMPLATES,
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
         static CYC_B: Source = Source {
             id: 110,
@@ -2970,6 +3121,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         /// Build a concrete root whose only content is one instantiation
@@ -2995,6 +3147,7 @@ mod test {
                     templates: &[],
                     instantiations: &INSTS,
                     module_type_params: &NO_TYPE_PARAMS,
+                    compiled_instances: &[],
                 };
                 &ROOT
             }};
@@ -3082,6 +3235,7 @@ mod test {
                 templates: &[],
                 instantiations: &MISSING_INSTS,
                 module_type_params: &NO_TYPE_PARAMS,
+                compiled_instances: &[],
             };
             let err = MISSING_ROOT.wgsl_source().unwrap_err();
             match &err {
@@ -3116,6 +3270,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         /// A prelude whose import of a colliding definition is private:
@@ -3131,6 +3286,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         #[test]
@@ -3165,6 +3321,7 @@ mod test {
             templates: &ID_TEMPLATES,
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
         static CRAB_PRELUDE: Source = Source {
             id: 131,
@@ -3178,6 +3335,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         #[test]
@@ -3257,6 +3415,7 @@ mod test {
                 templates: &[],
                 instantiations: &NO_SUCH_INSTS,
                 module_type_params: &NO_TYPE_PARAMS,
+                compiled_instances: &[],
             };
             let err = OWN_ROOT.wgsl_source().unwrap_err();
             match &err {
@@ -3302,6 +3461,7 @@ mod test {
             templates: &HIDDEN_TEMPLATES,
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         /// References `Hidden` without instantiating it (a `Type::Struct`
@@ -3339,6 +3499,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
         static UNRESOLVED_ROOT: Source = Source {
             id: 227,
@@ -3350,6 +3511,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         #[test]
@@ -3464,6 +3626,7 @@ mod test {
             templates: &OUTER_DEFS_TEMPLATES,
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         #[test]
@@ -3491,6 +3654,7 @@ mod test {
                 templates: &[],
                 instantiations: &OUTER_INSTS,
                 module_type_params: &NO_TYPE_PARAMS,
+                compiled_instances: &[],
             };
             let err = OUTER_ROOT.assemble_ir().unwrap_err();
             match &err {
@@ -3538,6 +3702,7 @@ mod test {
                 templates: &[],
                 instantiations: &NO_INSTS,
                 module_type_params: &NO_TYPE_PARAMS,
+                compiled_instances: &[],
             };
             static USER: Source = Source {
                 id: 225,
@@ -3549,6 +3714,7 @@ mod test {
                 templates: &[],
                 instantiations: &NO_INSTS,
                 module_type_params: &NO_TYPE_PARAMS,
+                compiled_instances: &[],
             };
             let src = USER.wgsl_source().expect("concrete source");
             assert!(
@@ -3587,6 +3753,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         fn item_names(module: &ir::Module) -> Vec<String> {
@@ -3616,6 +3783,7 @@ mod test {
                 templates: &[],
                 instantiations: &NO_INSTS,
                 module_type_params: &NO_TYPE_PARAMS,
+                compiled_instances: &[],
             };
             let assembled = PRIVATE_USER.assemble_ir().expect("concrete assembly");
             let names = item_names(&assembled);
@@ -3648,6 +3816,7 @@ mod test {
                 templates: &[],
                 instantiations: &HOP_INSTS,
                 module_type_params: &NO_TYPE_PARAMS,
+                compiled_instances: &[],
             };
             let assembled = HOP_ROOT
                 .assemble_ir()
@@ -3707,6 +3876,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
         static CYC_RIGHT: Source = Source {
             id: 261,
@@ -3718,6 +3888,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         #[test]
@@ -3805,6 +3976,7 @@ mod test {
             templates: &NAMED_DEFS_TEMPLATES,
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         /// `pub use named_defs::id;` — the alias table entry is the
@@ -3823,6 +3995,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         #[test]
@@ -3864,6 +4037,7 @@ mod test {
                 templates: &[],
                 instantiations: &HIDDEN_INSTS,
                 module_type_params: &NO_TYPE_PARAMS,
+                compiled_instances: &[],
             };
             let err = HIDDEN_ROOT.wgsl_source().unwrap_err();
             match &err {
@@ -3897,6 +4071,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         #[test]
@@ -3934,6 +4109,7 @@ mod test {
                 templates: &[],
                 instantiations: &NO_INSTS,
                 module_type_params: &NO_TYPE_PARAMS,
+                compiled_instances: &[],
             };
             let root = id_root!(277, &[&AMBIGUOUS_HOP]);
             let err = root.wgsl_source().unwrap_err();
@@ -3967,6 +4143,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
         static NAMED_CONST_EXPORT: NamedExport = NamedExport {
             name: "ASSEMBLED_CONST",
@@ -3982,6 +4159,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
         static GLOB_HOP_ROOT: Source = Source {
             id: 280,
@@ -3993,6 +4171,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
         static NAMED_HOP_ROOT: Source = Source {
             id: 281,
@@ -4004,6 +4183,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         #[test]
@@ -4068,6 +4248,7 @@ mod test {
             templates: &[],
             instantiations: &NO_INSTS,
             module_type_params: &NO_TYPE_PARAMS,
+            compiled_instances: &[],
         };
 
         #[test]
@@ -4125,6 +4306,7 @@ mod test {
                 templates: &[],
                 instantiations: &NO_INSTS,
                 module_type_params: &NO_TYPE_PARAMS,
+                compiled_instances: &[],
             };
             let err = UNRESOLVED_ID_ROOT.assemble_ir().unwrap_err();
             match &err {

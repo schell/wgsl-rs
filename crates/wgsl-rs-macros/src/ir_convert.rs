@@ -981,13 +981,13 @@ fn fn_path(p: &parse::FnPath) -> Result<ir::FnPath> {
                     method_const_args: Vec::new(),
                 })
             } else if !method_type_args.is_empty() || !method_const_args.is_empty() {
-                return Err(ConvertError::Unsupported {
+                Err(ConvertError::Unsupported {
                     span: ty.span(),
                     note: format!(
                         "generic method call '{}::{}::<...>' was not resolved by monomorphization",
                         ty, method
                     ),
-                });
+                })
             } else {
                 Ok(ir::FnPath::TypeMethod {
                     ty: ty.to_string(),

@@ -265,6 +265,33 @@ fn collect_ir_instantiation<'a>(
         mangled_const_args,
     );
 
+    // Method dependencies (wgslrs-17.6): instantiate the shipped method
+    // templates referenced by this template's body and rewrite the
+    // shipped call sites to the method instances, mirroring the text
+    // path.
+    let mut items = items;
+    let mut method_rewrites: Vec<(String, String, String)> = Vec::new();
+    for mdep in template.method_dependencies {
+        let (instance_name, chunk) = crate::instantiate_method_dep(
+            source,
+            mdep,
+            type_args,
+            mangled_type_args,
+            const_args,
+            seen,
+            emitted_names,
+        )?;
+        if !chunk.is_empty() {
+            out.extend(chunk);
+        }
+        method_rewrites.push((
+            mdep.self_name.to_string(),
+            mdep.method.to_string(),
+            instance_name,
+        ));
+    }
+    ir::rewrite_method_calls(&mut items, &method_rewrites);
+
     // Cross-chunk dedup with provenance, mirroring the text path
     // (wgsl-rs#5): the provider's own source chunk may already contain
     // this very instantiation — its macro-time monomorphizer compiled

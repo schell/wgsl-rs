@@ -1728,6 +1728,8 @@ mod tests {
                 path: FnPath::TypeMethod {
                     ty: "MyType".into(),
                     method: "get".into(),
+                    method_type_args: [].into(),
+                    method_const_args: [].into(),
                 },
                 type_args: vec![scalar(ScalarType::F32)],
                 params: vec![],

@@ -673,6 +673,8 @@ fn method_call(ty: &str, method: &str, params: Vec<Expr>) -> Expr {
         path: FnPath::TypeMethod {
             ty: ty.to_string(),
             method: method.to_string(),
+            method_type_args: Vec::new(),
+            method_const_args: Vec::new(),
         },
         type_args: vec![],
         params,

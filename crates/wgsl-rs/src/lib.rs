@@ -266,6 +266,11 @@ pub struct GenericTemplate {
     /// Each entry records a call to another generic function, with a mapping
     /// from the callee's type params back to this template's type params.
     pub dependencies: &'static [TemplateDependency],
+    /// Calls to generic method templates inside this template's shipped
+    /// body (wgslrs-17.6): each entry instantiates a shipped method
+    /// template and rewrites the shipped call site to the method
+    /// instance.
+    pub method_dependencies: &'static [MethodDependency],
 }
 
 /// A transitive dependency from one generic template to another.
@@ -276,6 +281,32 @@ pub struct TemplateDependency {
     /// Maps each of the callee's type params to one of the caller's type
     /// params, by index. For example, if `quadruple<T>` calls `double::<T>()`,
     /// the mapping is `&[0]` (double's 0th param = quadruple's 0th param).
+    pub type_param_mapping: &'static [usize],
+}
+
+/// A method-template dependency recorded from a shipped template's body
+/// (wgslrs-17.6): instantiating the enclosing template also instantiates
+/// the named shipped method template, substituting its own params
+/// positionally from the enclosing template's args and rewriting the
+/// shipped call site to the method instance.
+#[derive(Clone, Debug)]
+pub struct MethodDependency {
+    /// The shipped method template's name (e.g. `Counter_add` for
+    /// `impl Counter { fn add<U>(..) }`), resolved like any template
+    /// through `resolve_template`.
+    pub template_name: &'static str,
+    /// The call site's self type as shipped (e.g. `Counter`); the call
+    /// rewrite matches the (renamed) `ty` of the shipped `Type::method`
+    /// call against this.
+    pub self_name: &'static str,
+    /// The method ident; also the shipped fn item's name inside the
+    /// method template's items (renamed to the instance name at runtime).
+    pub method: &'static str,
+    /// For each call argument (in call order), the index of the
+    /// enclosing template's parameter it binds. This both substitutes
+    /// the shipped method template's params positionally and provides
+    /// the argument components of the instance name
+    /// (`mangle([self_name, method, mapped args…])`).
     pub type_param_mapping: &'static [usize],
 }
 
@@ -720,6 +751,38 @@ fn instantiate_template_into<'a>(
         mangled_const_args,
     );
 
+    // Method dependencies (wgslrs-17.6): instantiate the shipped method
+    // templates referenced by this template's body and rewrite the
+    // shipped call sites to the method instances.
+    let mut method_rewrites: Vec<(String, String, String)> = Vec::new();
+    for mdep in template.method_dependencies {
+        let (instance_name, chunk) = instantiate_method_dep(
+            source,
+            mdep,
+            type_args,
+            mangled_type_args,
+            const_args,
+            seen,
+            emitted_names,
+        )?;
+        if !chunk.is_empty() {
+            let mut resolved_chunk = chunk;
+            ir::deshadow_items(&mut resolved_chunk);
+            ir::suffix_items_with_type_imports(&mut resolved_chunk, imports);
+            imports.extend(ir::type_imports_in_items(&resolved_chunk));
+            if ir::items_need_tier1_extension(&resolved_chunk) {
+                *needs_tier1 = true;
+            }
+            out.push_str(&ir::render_items(&resolved_chunk));
+        }
+        method_rewrites.push((
+            mdep.self_name.to_string(),
+            mdep.method.to_string(),
+            instance_name,
+        ));
+    }
+    ir::rewrite_method_calls(&mut items, &method_rewrites);
+
     // Cross-chunk dedup with provenance (wgsl-rs#5): the provider's own
     // source chunk may already contain this very instantiation — its
     // macro-time monomorphizer compiled it (recorded in
@@ -985,6 +1048,265 @@ pub(crate) fn build_instance_items(
         ir::rename_items(&mut items, template.name, &instance_name);
     }
     items
+}
+
+/// Instantiates one shipped method template for a method dependency and
+/// returns the instance fn name plus the (possibly empty, when the
+/// instance was already assembled or is provenance-deduplicated) chunk
+/// items (wgslrs-17.6).
+///
+/// The chunk is named `mangle([self_name, method, mapped args…])` — the
+/// same components the macro-time `mangle_method_name` uses — so a
+/// consumer-side runtime instance and a provider-side macro-time
+/// instance share one name and dedup through thewgsl-rs#5 provenance
+/// (method instances record their mangled self type as the template
+/// label). The mapping substitutes the shipped method template's own
+/// params positionally from the enclosing template's args; the chunk's
+/// body calls are renamed to the instance name. The chunk's own fn
+/// dependencies are instantiated one level deep; deeper chains trip the
+/// #237 unresolved-reference check loudly instead of leaking an
+/// un-mangled identifier.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn instantiate_method_dep<'a>(
+    source: &'a Source,
+    dep: &'a MethodDependency,
+    enclosing_type_args: &[ir::Type],
+    enclosing_mangled_args: &[String],
+    enclosing_const_args: &[ir::ConstValue],
+    seen: &mut HashSet<(u64, String, Vec<String>, Vec<String>)>,
+    emitted_names: &mut EmittedNames,
+) -> Result<(String, Vec<ir::Item>), SourceError<'a>> {
+    let mapped_mangled: Vec<String> = dep
+        .type_param_mapping
+        .iter()
+        .map(|&i| enclosing_mangled_args[i].clone())
+        .collect();
+    let mapped_types: Vec<ir::Type> = dep
+        .type_param_mapping
+        .iter()
+        .map(|&i| enclosing_type_args[i].clone())
+        .collect();
+
+    // The instance name is a pure function of (self, method, mapped
+    // args) — known before any resolution, so a deduped chunk still
+    // returns a usable rewrite spec.
+    let instance_name = {
+        let mut components: Vec<String> = Vec::with_capacity(2 + mapped_mangled.len());
+        components.push(dep.self_name.to_string());
+        components.push(dep.method.to_string());
+        for arg in &mapped_mangled {
+            components.push(arg.clone());
+        }
+        let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
+        ir::mangle(&str_components)
+    };
+
+    let key = (
+        source.id,
+        dep.template_name.to_string(),
+        mapped_mangled.clone(),
+        Vec::new(),
+    );
+    if !seen.insert(key) {
+        return Ok((instance_name, Vec::new()));
+    }
+
+    let (_def_source, method_template) =
+        resolve_template(&[source], dep.template_name, &mapped_mangled)?;
+
+    let mut items = (method_template.ir_constructor)();
+    let mut subst: HashMap<String, ir::Type> = HashMap::new();
+    for (param, arg) in method_template.type_params.iter().zip(mapped_types.iter()) {
+        subst.insert((*param).to_string(), arg.clone());
+    }
+    ir::substitute_items(&mut items, &subst);
+
+    // The chunk's own fn dependencies land BEFORE the method instance
+    // fn, deps-first like every other chunk.
+    let mut chunk: Vec<ir::Item> = Vec::new();
+    for fndep in method_template.dependencies {
+        let dep_mangled: Vec<String> = fndep
+            .type_param_mapping
+            .iter()
+            .map(|&i| mapped_mangled[i].clone())
+            .collect();
+        let dep_args: Vec<ir::Type> = fndep
+            .type_param_mapping
+            .iter()
+            .map(|&i| mapped_types[i].clone())
+            .collect();
+        let (_dep_source, dep_template) = resolve_template(&[source], fndep.callee, &dep_mangled)?;
+        let dep_key = (
+            source.id,
+            fndep.callee.to_string(),
+            dep_mangled.clone(),
+            Vec::new(),
+        );
+        if seen.insert(dep_key) {
+            let (dep_chunk_ok, dep_items) = {
+                let dep_items = build_instance_items(
+                    dep_template,
+                    &dep_args,
+                    enclosing_const_args,
+                    &dep_mangled,
+                    &[],
+                );
+                // Provenance dedup for the fn-dep chunk: skip silently
+                // when the defining chunk compiled this very fn instance.
+                let compiled = dep_items.iter().all(|item| {
+                    let name = match item {
+                        ir::Item::Struct(s) => Some(s.name.as_str()),
+                        ir::Item::Fn(f) => Some(f.name.as_ref()),
+                        _ => None,
+                    };
+                    match name {
+                        Some(name) => emitted_names
+                            .get(name)
+                            .map(|entries| {
+                                entries.len() == 1
+                                    && matches!(
+                                        &entries[0],
+                                        EmittedProvenance::Compiled {
+                                            source_id,
+                                            template_name,
+                                            ..
+                                        } if *source_id == source.id
+                                            && template_name.as_str() == fndep.callee
+                                    )
+                            })
+                            .unwrap_or(false),
+                        None => true,
+                    }
+                });
+                (!compiled, dep_items)
+            };
+            if dep_chunk_ok && !dep_items.is_empty() {
+                for item in &dep_items {
+                    match item {
+                        ir::Item::Struct(s) => {
+                            emitted_names.entry(s.name.to_string()).or_insert_with(|| {
+                                vec![EmittedProvenance::Compiled {
+                                    source_id: source.id,
+                                    template_name: fndep.callee.to_string(),
+                                    source_name: source.name.to_string(),
+                                }]
+                            });
+                        }
+                        ir::Item::Fn(f) => {
+                            emitted_names.entry(f.name.to_string()).or_insert_with(|| {
+                                vec![EmittedProvenance::Compiled {
+                                    source_id: source.id,
+                                    template_name: fndep.callee.to_string(),
+                                    source_name: source.name.to_string(),
+                                }]
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                chunk.extend(dep_items);
+            }
+        }
+    }
+
+    ir::rename_items(&mut items, dep.method, &instance_name);
+    chunk.extend(items);
+
+    // Cross-chunk provenance dedup + collision check, mirroring the
+    // structural instance check: the method instance is deduplicated
+    // only when the defining chunk itself compiled this exact
+    // instantiation (its macro-time record lives under the mangled
+    // self type); an authored or differently-compiled match is a loud
+    // wgsl-rs#5 collision.
+    let mut colliding: Option<(String, String)> = None;
+    let mut already_emitted = true;
+    for item in &chunk {
+        let name = match item {
+            ir::Item::Struct(s) => Some(s.name.as_str()),
+            ir::Item::Fn(f) => Some(f.name.as_ref()),
+            _ => None,
+        };
+        let Some(name) = name else { continue };
+        match emitted_names.get(name) {
+            Some(entries) => {
+                let legit = entries.len() == 1
+                    && matches!(
+                        &entries[0],
+                        EmittedProvenance::Compiled {
+                            source_id,
+                            template_name,
+                            ..
+                        } if *source_id == source.id && template_name == dep.self_name
+                    );
+                if legit {
+                    continue;
+                }
+                let colliding_source = entries
+                    .first()
+                    .map(|e| match e {
+                        EmittedProvenance::Authored { source_name } => source_name.clone(),
+                        EmittedProvenance::Compiled { source_name, .. } => source_name.clone(),
+                    })
+                    .unwrap_or_else(|| source.name.to_string());
+                if colliding.is_none() {
+                    colliding = Some((name.to_string(), colliding_source));
+                }
+            }
+            None => already_emitted = false,
+        }
+    }
+    if let Some((item_name, colliding_source_name)) = colliding {
+        return Err(SourceError::CollidingInstance {
+            source_name: source.name.to_string(),
+            template_name: dep.template_name.to_string(),
+            mangled_type_args: mapped_mangled.clone(),
+            item_name,
+            colliding_source_name,
+        });
+    }
+    if already_emitted {
+        return Ok((instance_name, Vec::new()));
+    }
+
+    // #237 unresolved-reference check against the defining source's
+    // nameable set (mirrors the structural instance check).
+    let mut template_names: HashSet<String> = HashSet::new();
+    collect_template_names(source, &mut template_names);
+    if let Some(offense) = ir::find_unresolved_template_refs(&chunk, &template_names) {
+        return Err(SourceError::UnresolvedTemplateRef {
+            source_name: source.name.to_string(),
+            template_name: offense.template,
+            member: offense.member,
+            has_type_args: offense.has_type_args,
+        });
+    }
+
+    // Publish the emitted names so later chunks dedup against them.
+    for item in &chunk {
+        match item {
+            ir::Item::Struct(s) => {
+                emitted_names.entry(s.name.to_string()).or_insert_with(|| {
+                    vec![EmittedProvenance::Compiled {
+                        source_id: source.id,
+                        template_name: dep.self_name.to_string(),
+                        source_name: source.name.to_string(),
+                    }]
+                });
+            }
+            ir::Item::Fn(f) => {
+                emitted_names.entry(f.name.to_string()).or_insert_with(|| {
+                    vec![EmittedProvenance::Compiled {
+                        source_id: source.id,
+                        template_name: dep.self_name.to_string(),
+                        source_name: source.name.to_string(),
+                    }]
+                });
+            }
+            _ => {}
+        }
+    }
+
+    Ok((instance_name, chunk))
 }
 
 /// Harvest the types a template instance would export, for
@@ -2544,7 +2866,8 @@ mod glm_quat_test {
 #[allow(dead_code)]
 mod test {
     use crate::{
-        GenericTemplate, NamedExport, Source, TemplateDependency, TemplateInstantiation, ir, wgsl,
+        GenericTemplate, MethodDependency, NamedExport, Source, TemplateDependency,
+        TemplateInstantiation, ir, wgsl,
     };
 
     /// Empty named re-export alias table for hand-built test sources.
@@ -2818,12 +3141,14 @@ mod test {
             vec![ir::Type::Scalar(ir::ScalarType::F32)]
         }
         static DEP: [TemplateDependency; 0] = [];
+        static EMPTY_METHOD_DEPS: [MethodDependency; 0] = [];
         static A_TEMPLATES: [GenericTemplate; 1] = [GenericTemplate {
             name: "shared",
             type_params: &["T"],
             const_params: &[],
             ir_constructor: shared_template_items,
             dependencies: &DEP,
+            method_dependencies: &EMPTY_METHOD_DEPS,
         }];
         static B_TEMPLATES: [GenericTemplate; 1] = [GenericTemplate {
             name: "shared",
@@ -2831,6 +3156,7 @@ mod test {
             const_params: &[],
             ir_constructor: shared_template_items,
             dependencies: &DEP,
+            method_dependencies: &EMPTY_METHOD_DEPS,
         }];
         static EMPTY_SOURCES: [&Source; 0] = [];
         static EMPTY_INSTS: [TemplateInstantiation; 0] = [];
@@ -2909,7 +3235,8 @@ mod test {
         //! chains, diamonds, and import cycles.
 
         use crate::{
-            GenericTemplate, NamedExport, Source, TemplateDependency, TemplateInstantiation, ir,
+            GenericTemplate, MethodDependency, NamedExport, Source, TemplateDependency,
+            TemplateInstantiation, ir,
         };
 
         /// Empty named re-export alias table for hand-built test sources.
@@ -2960,12 +3287,14 @@ mod test {
         }
 
         static DEP: [TemplateDependency; 0] = [];
+        static EMPTY_METHOD_DEPS: [MethodDependency; 0] = [];
         static ID_TEMPLATES: [GenericTemplate; 1] = [GenericTemplate {
             name: "id",
             type_params: &["T"],
             const_params: &[],
             ir_constructor: id_template_items,
             dependencies: &DEP,
+            method_dependencies: &EMPTY_METHOD_DEPS,
         }];
         static NO_SOURCES: [&Source; 0] = [];
         static NO_INSTS: [TemplateInstantiation; 0] = [];
@@ -3450,6 +3779,7 @@ mod test {
             const_params: &[],
             ir_constructor: hidden_template_items,
             dependencies: &DEP,
+            method_dependencies: &EMPTY_METHOD_DEPS,
         }];
         static HIDDEN_DEFS: Source = Source {
             id: 116,
@@ -3607,6 +3937,7 @@ mod test {
                 const_params: &[],
                 ir_constructor: outer_template_items,
                 dependencies: &DEP,
+                method_dependencies: &EMPTY_METHOD_DEPS,
             },
             GenericTemplate {
                 name: "helper",
@@ -3614,6 +3945,7 @@ mod test {
                 const_params: &[],
                 ir_constructor: helper_template_items,
                 dependencies: &DEP,
+                method_dependencies: &EMPTY_METHOD_DEPS,
             },
         ];
         static OUTER_DEFS: Source = Source {
@@ -3957,6 +4289,7 @@ mod test {
                 const_params: &[],
                 ir_constructor: id_template_items,
                 dependencies: &DEP,
+                method_dependencies: &EMPTY_METHOD_DEPS,
             },
             GenericTemplate {
                 name: "hidden",
@@ -3964,6 +4297,7 @@ mod test {
                 const_params: &[],
                 ir_constructor: unexported_template_items,
                 dependencies: &DEP,
+                method_dependencies: &EMPTY_METHOD_DEPS,
             },
         ];
         static NAMED_DEFS: Source = Source {

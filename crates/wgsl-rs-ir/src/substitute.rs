@@ -1336,11 +1336,7 @@ fn rewrite_method_calls_in_stmt(stmt: &mut Stmt, rewrites: &[(String, String, St
         Stmt::Loop { body } => rewrite_method_calls_in_block(body, rewrites),
         Stmt::Expr { expr, .. } => rewrite_method_calls_in_expr(expr, rewrites),
         Stmt::If(i) => rewrite_method_calls_in_if(i, rewrites),
-        Stmt::Return(e) => {
-            if let Some(e) = e {
-                rewrite_method_calls_in_expr(e, rewrites);
-            }
-        }
+        Stmt::Return(Option::Some(e)) => rewrite_method_calls_in_expr(e, rewrites),
         Stmt::For(f) => {
             if let Some(ty) = &mut f.var_ty {
                 rewrite_method_calls_in_type(ty, rewrites);

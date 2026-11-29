@@ -615,6 +615,25 @@ fn gen_wgsl_module(
                 })
                 .collect();
 
+            let method_dep_entries: Vec<proc_macro2::TokenStream> = tmpl
+                .method_dependencies
+                .iter()
+                .map(|mdep| {
+                    let template_name = &mdep.template_name;
+                    let self_name = &mdep.self_name;
+                    let method = &mdep.method;
+                    let mapping = &mdep.type_param_mapping;
+                    quote! {
+                        #crate_path::MethodDependency {
+                            template_name: #template_name,
+                            self_name: #self_name,
+                            method: #method,
+                            type_param_mapping: &[#(#mapping),*],
+                        }
+                    }
+                })
+                .collect();
+
             Ok::<_, WgslGenError>(quote! {
                 #crate_path::GenericTemplate {
                     name: #name_lit,
@@ -622,6 +641,7 @@ fn gen_wgsl_module(
                     const_params: &[#(#const_params),*],
                     ir_constructor: #ctor_ident,
                     dependencies: &[#(#dep_entries),*],
+                    method_dependencies: &[#(#method_dep_entries),*],
                 }
             })
         })

@@ -1487,6 +1487,8 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "Vec2f".to_string(),
                 method: "from_array".to_string(),
+                method_type_args: Vec::new(),
+                method_const_args: Vec::new(),
             },
             type_args: vec![],
             params: vec![],
@@ -1497,6 +1499,8 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "Mat2x3f".to_string(),
                 method: "zero".to_string(),
+                method_type_args: Vec::new(),
+                method_const_args: Vec::new(),
             },
             type_args: vec![],
             params: vec![],
@@ -1512,6 +1516,8 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "MyStruct".to_string(),
                 method: "get".to_string(),
+                method_type_args: Vec::new(),
+                method_const_args: Vec::new(),
             },
             type_args: vec![],
             params: vec![],
@@ -1523,6 +1529,8 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "MyVec3f".to_string(),
                 method: "get".to_string(),
+                method_type_args: Vec::new(),
+                method_const_args: Vec::new(),
             },
             type_args: vec![],
             params: vec![],

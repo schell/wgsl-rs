@@ -487,8 +487,33 @@ fn static_lit(p: &TokenStream, l: &ir::Lit) -> TokenStream {
 fn static_fn_path(p: &TokenStream, f: &ir::FnPath) -> TokenStream {
     match f {
         ir::FnPath::Ident(name) => quote! { #p::static_ir::StaticFnPath::Ident(#name) },
-        ir::FnPath::TypeMethod { ty, method } => {
-            quote! { #p::static_ir::StaticFnPath::TypeMethod { ty: #ty, method: #method } }
+        ir::FnPath::TypeMethod {
+            ty,
+            method,
+            method_type_args,
+            method_const_args,
+        } => {
+            let static_type_args: Vec<TokenStream> = method_type_args
+                .iter()
+                .map(|arg| static_type(p, arg))
+                .collect();
+            let static_const_args: Vec<TokenStream> = method_const_args
+                .iter()
+                .map(|value| match value {
+                    ir::ConstValue::Int(n) => {
+                        quote! { #p::ConstValue::Int(#n) }
+                    }
+                    ir::ConstValue::Bool(b) => {
+                        quote! { #p::ConstValue::Bool(#b) }
+                    }
+                })
+                .collect();
+            quote! { #p::static_ir::StaticFnPath::TypeMethod {
+                ty: #ty,
+                method: #method,
+                method_type_args: &[#(#static_type_args),*],
+                method_const_args: &[#(#static_const_args),*],
+            } }
         }
     }
 }

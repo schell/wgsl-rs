@@ -557,7 +557,7 @@ impl TypeEnv {
             } => {
                 let callee = match path {
                     FnPath::Ident(name) => name.clone(),
-                    FnPath::TypeMethod { ty, method } => mangle(&[ty, method]),
+                    FnPath::TypeMethod { ty, method, .. } => mangle(&[ty, method]),
                 };
                 if let Some(sig) = self.fn_sigs.get(&callee) {
                     sig.ret.clone()
@@ -958,7 +958,7 @@ impl SuffixPass {
     ) {
         let callee = match path {
             FnPath::Ident(name) => name.clone(),
-            FnPath::TypeMethod { ty, method } => mangle(&[ty, method]),
+            FnPath::TypeMethod { ty, method, .. } => mangle(&[ty, method]),
         };
         if let Some(sig) = self.env.fn_sigs.get(&callee).cloned() {
             for (i, arg) in params.iter_mut().enumerate() {

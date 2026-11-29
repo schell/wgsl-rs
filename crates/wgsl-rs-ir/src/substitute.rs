@@ -202,9 +202,16 @@ fn rename_expr(e: &mut Expr, from: &str, to: &str) {
                         *name = to.to_string();
                     }
                 }
-                FnPath::TypeMethod { ty, .. } => {
+                FnPath::TypeMethod {
+                    ty,
+                    method_type_args,
+                    ..
+                } => {
                     if ty == from {
                         *ty = to.to_string();
+                    }
+                    for arg in method_type_args.iter_mut() {
+                        rename_type(arg, from, to);
                     }
                 }
             }
@@ -450,11 +457,24 @@ fn sub_expr(e: &mut Expr, s: &HashMap<String, Type>) {
             // `Type::method()` calls where `Type` is a type param need
             // their `ty` rewritten too. The IR keeps the path as a String,
             // so we convert the concrete substitution to its identifier
-            // form (mangled name).
-            if let FnPath::TypeMethod { ty, .. } = path
-                && let Some(concrete) = s.get(ty.as_str())
+            // form (mangled name). The method segment's own type args
+            // (preserved for runtime method-instantiation, wgslrs-17.6)
+            // are substituted as well: a shipped call like
+            // `Counter::add::<T>` inside a template instantiated with
+            // `T = u32` becomes a concrete call the method-dep pass can
+            // key on.
+            if let FnPath::TypeMethod {
+                ty,
+                method_type_args,
+                ..
+            } = path
             {
-                *ty = type_to_ident(concrete);
+                if let Some(concrete) = s.get(ty.as_str()) {
+                    *ty = type_to_ident(concrete);
+                }
+                for arg in method_type_args.iter_mut() {
+                    sub_type(arg, s);
+                }
             }
             for ta in type_args {
                 sub_type(ta, s);
@@ -1141,6 +1161,215 @@ fn ref_const(c: &ItemConst, t: &HashSet<String>) -> Option<UnresolvedTemplateRef
     ref_type(&c.ty, t).or_else(|| ref_expr(&c.expr, t))
 }
 
+/// Rewrites method-turbofish calls in `items` to their instantiated
+/// fn names (wgslrs-17.6).
+///
+/// A `Type::method::<Args>(...)` call whose `(ty, method)` pair matches
+/// one of `rewrites` becomes `FnPath::Ident(instance_fn_name)` with the
+/// method args cleared — the same end state monomorphization's rewrite
+/// produces at macro time. Calls with different `(ty, method)` pairs are
+/// untouched.
+pub fn rewrite_method_calls(items: &mut [Item], rewrites: &[(String, String, String)]) {
+    if rewrites.is_empty() {
+        return;
+    }
+    for item in items {
+        rewrite_method_calls_in_item(item, rewrites);
+    }
+}
+
+fn rewrite_method_calls_in_item(item: &mut Item, rewrites: &[(String, String, String)]) {
+    match item {
+        Item::Fn(f) => rewrite_method_calls_in_fn(f, rewrites),
+        Item::Impl(i) => {
+            for ii in &mut i.items {
+                if let ImplItem::Fn(f) = ii {
+                    rewrite_method_calls_in_fn(f, rewrites);
+                }
+            }
+        }
+        Item::Struct(s) => {
+            for field in &mut s.fields {
+                rewrite_method_calls_in_type(&mut field.ty, rewrites);
+            }
+        }
+        Item::Const(c) => rewrite_method_calls_in_expr(&mut c.expr, rewrites),
+        Item::Uniform(u) => rewrite_method_calls_in_type(&mut u.ty, rewrites),
+        Item::Storage(s) => rewrite_method_calls_in_type(&mut s.ty, rewrites),
+        Item::Workgroup(w) => rewrite_method_calls_in_type(&mut w.ty, rewrites),
+        Item::Sampler(sa) => rewrite_method_calls_in_type(&mut sa.ty, rewrites),
+        Item::Texture(tx) => rewrite_method_calls_in_type(&mut tx.ty, rewrites),
+        Item::Enum(_) => {}
+    }
+}
+
+fn rewrite_method_calls_in_fn(f: &mut ItemFn, rewrites: &[(String, String, String)]) {
+    for arg in &mut f.inputs {
+        rewrite_method_calls_in_type(&mut arg.ty, rewrites);
+    }
+    if let ReturnType::Type { ty, .. } = &mut f.return_type {
+        rewrite_method_calls_in_type(ty, rewrites);
+    }
+    rewrite_method_calls_in_block(&mut f.block, rewrites);
+}
+
+fn rewrite_method_calls_in_type(ty: &mut Type, rewrites: &[(String, String, String)]) {
+    match ty {
+        Type::Struct { type_args, .. } => {
+            for arg in type_args.iter_mut() {
+                rewrite_method_calls_in_type(arg, rewrites);
+            }
+        }
+        Type::Array { elem, len } => {
+            rewrite_method_calls_in_type(elem, rewrites);
+            rewrite_method_calls_in_expr(len, rewrites);
+        }
+        Type::RuntimeArray { elem } | Type::Atomic { elem } => {
+            rewrite_method_calls_in_type(elem, rewrites)
+        }
+        Type::Ptr { elem, .. } => rewrite_method_calls_in_type(elem, rewrites),
+        Type::Phantom { elem } => rewrite_method_calls_in_type(elem, rewrites),
+        Type::AssocType { ty: inner, .. } => rewrite_method_calls_in_type(inner, rewrites),
+        _ => {}
+    }
+}
+
+fn rewrite_method_calls_in_expr(e: &mut Expr, rewrites: &[(String, String, String)]) {
+    match e {
+        Expr::FnCall {
+            path, type_args, ..
+        } => {
+            if let FnPath::TypeMethod {
+                ty,
+                method,
+                method_type_args,
+                method_const_args,
+            } = path
+                && let Some((_, _, instance_name)) = rewrites
+                    .iter()
+                    .find(|(spec_ty, spec_method, _)| spec_ty == ty && spec_method == method)
+            {
+                // Clear the borrowed fields before the path is replaced:
+                // the arg vecs live inside the path (the E0506 pattern the
+                // macro-side rewrites hit too).
+                let instance_name = instance_name.clone();
+                method_type_args.clear();
+                method_const_args.clear();
+                type_args.clear();
+                *path = FnPath::Ident(instance_name);
+            }
+            for ta in type_args.iter_mut() {
+                rewrite_method_calls_in_type(ta, rewrites);
+            }
+        }
+        Expr::Array { elems } => {
+            for elem in elems.iter_mut() {
+                rewrite_method_calls_in_expr(elem, rewrites);
+            }
+        }
+        Expr::Paren(inner) | Expr::Reference(inner) => {
+            rewrite_method_calls_in_expr(inner, rewrites)
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            rewrite_method_calls_in_expr(lhs, rewrites);
+            rewrite_method_calls_in_expr(rhs, rewrites);
+        }
+        Expr::Unary { expr, .. } => rewrite_method_calls_in_expr(expr, rewrites),
+        Expr::ArrayIndexing { lhs, index } => {
+            rewrite_method_calls_in_expr(lhs, rewrites);
+            rewrite_method_calls_in_expr(index, rewrites);
+        }
+        Expr::Swizzle { lhs, params, .. } => {
+            rewrite_method_calls_in_expr(lhs, rewrites);
+            if let Some(args) = params {
+                for arg in args.iter_mut() {
+                    rewrite_method_calls_in_expr(arg, rewrites);
+                }
+            }
+        }
+        Expr::Cast { lhs, ty } => {
+            rewrite_method_calls_in_expr(lhs, rewrites);
+            rewrite_method_calls_in_type(ty, rewrites);
+        }
+        Expr::Struct { fields, .. } => {
+            for field in fields.iter_mut() {
+                rewrite_method_calls_in_expr(&mut field.expr, rewrites);
+            }
+        }
+        Expr::ZeroValueArray { elem_type, len } => {
+            rewrite_method_calls_in_type(elem_type, rewrites);
+            rewrite_method_calls_in_expr(len, rewrites);
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_method_calls_in_block(block: &mut Block, rewrites: &[(String, String, String)]) {
+    for stmt in &mut block.stmts {
+        rewrite_method_calls_in_stmt(stmt, rewrites);
+    }
+}
+
+fn rewrite_method_calls_in_stmt(stmt: &mut Stmt, rewrites: &[(String, String, String)]) {
+    match stmt {
+        Stmt::Local(l) => {
+            if let Some(ty) = &mut l.ty {
+                rewrite_method_calls_in_type(ty, rewrites);
+            }
+            if let Some(init) = &mut l.init {
+                rewrite_method_calls_in_expr(init, rewrites);
+            }
+        }
+        Stmt::Const(c) => rewrite_method_calls_in_expr(&mut c.expr, rewrites),
+        Stmt::Assignment { lhs, rhs } => {
+            rewrite_method_calls_in_expr(lhs, rewrites);
+            rewrite_method_calls_in_expr(rhs, rewrites);
+        }
+        Stmt::CompoundAssignment { lhs, rhs, .. } => {
+            rewrite_method_calls_in_expr(lhs, rewrites);
+            rewrite_method_calls_in_expr(rhs, rewrites);
+        }
+        Stmt::While { condition, body } => {
+            rewrite_method_calls_in_expr(condition, rewrites);
+            rewrite_method_calls_in_block(body, rewrites);
+        }
+        Stmt::Loop { body } => rewrite_method_calls_in_block(body, rewrites),
+        Stmt::Expr { expr, .. } => rewrite_method_calls_in_expr(expr, rewrites),
+        Stmt::If(i) => rewrite_method_calls_in_if(i, rewrites),
+        Stmt::Return(e) => {
+            if let Some(e) = e {
+                rewrite_method_calls_in_expr(e, rewrites);
+            }
+        }
+        Stmt::For(f) => {
+            if let Some(ty) = &mut f.var_ty {
+                rewrite_method_calls_in_type(ty, rewrites);
+            }
+            rewrite_method_calls_in_expr(&mut f.from, rewrites);
+            rewrite_method_calls_in_expr(&mut f.to, rewrites);
+            rewrite_method_calls_in_block(&mut f.body, rewrites);
+        }
+        Stmt::Switch(sw) => {
+            rewrite_method_calls_in_expr(&mut sw.selector, rewrites);
+            for arm in &mut sw.arms {
+                rewrite_method_calls_in_block(&mut arm.body, rewrites);
+            }
+        }
+        Stmt::Block(b) => rewrite_method_calls_in_block(b, rewrites),
+        _ => {}
+    }
+}
+
+fn rewrite_method_calls_in_if(i: &mut StmtIf, rewrites: &[(String, String, String)]) {
+    rewrite_method_calls_in_expr(&mut i.condition, rewrites);
+    rewrite_method_calls_in_block(&mut i.then_block, rewrites);
+    match &mut i.else_branch {
+        Some(ElseBranch::Block(b)) => rewrite_method_calls_in_block(b, rewrites),
+        Some(ElseBranch::If(inner)) => rewrite_method_calls_in_if(inner, rewrites),
+        None => {}
+    }
+}
+
 fn ref_type(ty: &Type, t: &HashSet<String>) -> Option<UnresolvedTemplateRef> {
     match ty {
         Type::Struct { name, type_args } => {
@@ -1212,7 +1441,7 @@ fn ref_expr(e: &Expr, t: &HashSet<String>) -> Option<UnresolvedTemplateRef> {
                         has_type_args: false,
                     })
                 }
-                FnPath::TypeMethod { ty, method } if t.contains(ty.as_str()) => {
+                FnPath::TypeMethod { ty, method, .. } if t.contains(ty.as_str()) => {
                     Some(UnresolvedTemplateRef {
                         template: ty.to_string(),
                         member: Some(method.to_string()),

@@ -852,11 +852,24 @@ fn fn_path(p: &TokenStream, path: &ir::FnPath) -> TokenStream {
         ir::FnPath::Ident(name) => {
             quote! { #p::FnPath::Ident(::std::string::String::from(#name)) }
         }
-        ir::FnPath::TypeMethod { ty: t, method } => {
+        ir::FnPath::TypeMethod {
+            ty: t,
+            method,
+            method_type_args,
+            method_const_args,
+        } => {
+            let type_args_tokens: Vec<TokenStream> =
+                method_type_args.iter().map(|arg| ty(p, arg)).collect();
+            let const_args_tokens: Vec<TokenStream> = method_const_args
+                .iter()
+                .map(|value| emit_const_value(p, *value))
+                .collect();
             quote! {
                 #p::FnPath::TypeMethod {
                     ty: ::std::string::String::from(#t),
                     method: ::std::string::String::from(#method),
+                    method_type_args: ::std::vec![#(#type_args_tokens),*],
+                    method_const_args: ::std::vec![#(#const_args_tokens),*],
                 }
             }
         }

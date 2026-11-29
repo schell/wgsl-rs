@@ -635,7 +635,24 @@ pub enum UnOp {
 #[derive(Clone, Debug, PartialEq)]
 pub enum FnPath {
     Ident(String),
-    TypeMethod { ty: String, method: String },
+    TypeMethod {
+        ty: String,
+        method: String,
+        /// The method segment's own type arguments, preserved for runtime
+        /// method-instantiation (wgslrs-17.6): a shipped template body may
+        /// carry `Type::method::<T>(...)` calls whose arguments map
+        /// positionally onto the enclosing template's parameters. The
+        /// runtime instantiation substitutes them and the renderer composes
+        /// the instance name from the (substituted) args, so symbolic args
+        /// render placeholder names only in template previews, never in
+        /// concrete WGSL. Macro-time instantiation rewrites such calls to
+        /// `FnPath::Ident` and clears these.
+        method_type_args: Vec<Type>,
+        /// The method segment's own const arguments (already concrete
+        /// values; const params on method turbofish are not runtime-mapped
+        /// and stay fenced at the macro crate).
+        method_const_args: Vec<ConstValue>,
+    },
 }
 
 /// A struct expression field: `name: expr` or shorthand `name`.

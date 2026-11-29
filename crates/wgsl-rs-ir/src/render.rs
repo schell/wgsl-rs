@@ -994,7 +994,12 @@ fn write_fn_path(w: &mut Writer, p: &FnPath) {
             let translated = builtin_lookup::lookup(name).unwrap_or(name);
             w.write(translated);
         }
-        FnPath::TypeMethod { ty, method } => {
+        FnPath::TypeMethod {
+            ty,
+            method,
+            method_type_args,
+            method_const_args,
+        } => {
             // Resolve written Rust spellings (`Vec2f`) to the WGSL
             // predeclared name (`vec2f`) before mangling, so call sites
             // match the definition-side mangling (`mangle_type` prefixes
@@ -1003,8 +1008,43 @@ fn write_fn_path(w: &mut Writer, p: &FnPath) {
             // passes through the macro crate, so this resolution must
             // live here (wgsl-rs#230).
             let ty = builtin_lookup::lookup_type_name(ty).unwrap_or(ty);
-            w.write(&mangle(&[ty, method]));
+            if method_type_args.is_empty() && method_const_args.is_empty() {
+                w.write(&mangle(&[ty, method]));
+            } else {
+                // Method-level generic arguments preserved for runtime
+                // method-instantiation (wgslrs-17.6): compose the instance
+                // name from the (possibly substituted) args, exactly the
+                // component list the macro-side `mangle_method_name` uses.
+                // Symbolic args render placeholder names — this only ever
+                // reaches WGSL if a call that should have been rewritten
+                // (at macro time or by the runtime instantiator) was not,
+                // and WGSL validation fails loudly on the un-mangled name.
+                let mut components: Vec<String> =
+                    Vec::with_capacity(2 + method_type_args.len() + method_const_args.len());
+                components.push(ty.to_string());
+                components.push(method.to_string());
+                for arg in method_type_args {
+                    components.push(type_to_ident(arg));
+                }
+                for value in method_const_args {
+                    components.push(const_value_to_ident(value));
+                }
+                let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
+                let name = mangle(&str_components);
+                w.write(&name);
+            }
         }
+    }
+}
+
+/// Mangles a const value the way the macro-side `mangle_const_value`
+/// does: negative ints with an `n` prefix (a `-` cannot appear in a WGSL
+/// identifier), bools spelled `true`/`false` (wgslrs-17.6).
+fn const_value_to_ident(value: &ConstValue) -> String {
+    match value {
+        ConstValue::Int(n) if *n < 0 => format!("n{}", n.unsigned_abs()),
+        ConstValue::Int(n) => n.to_string(),
+        ConstValue::Bool(b) => b.to_string(),
     }
 }
 

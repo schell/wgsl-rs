@@ -267,7 +267,12 @@ impl<'a> From<&StaticLit<'a>> for Lit {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StaticFnPath<'a> {
     Ident(&'a str),
-    TypeMethod { ty: &'a str, method: &'a str },
+    TypeMethod {
+        ty: &'a str,
+        method: &'a str,
+        method_type_args: &'a [StaticType<'a>],
+        method_const_args: &'a [ConstValue],
+    },
 }
 
 /// Owned copy of the borrowed function path.
@@ -275,9 +280,16 @@ impl<'a> From<&StaticFnPath<'a>> for FnPath {
     fn from(s: &StaticFnPath<'a>) -> Self {
         match s {
             StaticFnPath::Ident(name) => FnPath::Ident(name.to_string()),
-            StaticFnPath::TypeMethod { ty, method } => FnPath::TypeMethod {
+            StaticFnPath::TypeMethod {
+                ty,
+                method,
+                method_type_args,
+                method_const_args,
+            } => FnPath::TypeMethod {
                 ty: ty.to_string(),
                 method: method.to_string(),
+                method_type_args: conv(method_type_args),
+                method_const_args: method_const_args.to_vec(),
             },
         }
     }
@@ -2349,9 +2361,16 @@ mod tests {
     fn to_static_fn_path(path: &FnPath) -> StaticFnPath<'static> {
         match path {
             FnPath::Ident(name) => StaticFnPath::Ident(leak_str(name)),
-            FnPath::TypeMethod { ty, method } => StaticFnPath::TypeMethod {
+            FnPath::TypeMethod {
+                ty,
+                method,
+                method_type_args,
+                method_const_args,
+            } => StaticFnPath::TypeMethod {
                 ty: leak_str(ty),
                 method: leak_str(method),
+                method_type_args: leak_slice(method_type_args.iter().map(to_static_type).collect()),
+                method_const_args: leak_slice(method_const_args.to_vec()),
             },
         }
     }

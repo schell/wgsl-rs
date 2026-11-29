@@ -956,13 +956,31 @@ fn fn_path(p: &parse::FnPath) -> Result<ir::FnPath> {
             method_const_args,
             ..
         } => {
-            // Method-segment turbofish arguments are consumed by
-            // monomorphization: every concrete call site is rewritten to the
-            // mangled instantiation name, and symbolic calls inside shipped
-            // template bodies are fenced at template-generation time. A
-            // leftover here would render the un-mangled `Type_method` name
-            // (or silently drop the arguments), so it is a loud error.
-            if !method_type_args.is_empty() || !method_const_args.is_empty() {
+            // Symbolic method-level arguments (type parameters of an
+            // enclosing template) are preserved for runtime
+            // method-instantiation (wgslrs-17.6): the shipped template's
+            // call is substituted and rewritten by the runtime
+            // instantiator, and the renderer composes the instance name
+            // from the substituted args. Concrete leftovers reaching IR
+            // are still a loud error — every concrete call site is
+            // rewritten by monomorphization, so surviving concrete
+            // arguments mean a call was silently dropped. Const args have
+            // no runtime mapping yet, so any of them reaching IR stays a
+            // loud error too.
+            let symbolic = method_type_args
+                .iter()
+                .all(|ty| matches!(ty, parse::Type::TypeParam { .. }));
+            if !method_type_args.is_empty() && symbolic && method_const_args.is_empty() {
+                Ok(ir::FnPath::TypeMethod {
+                    ty: ty.to_string(),
+                    method: method.to_string(),
+                    method_type_args: method_type_args
+                        .iter()
+                        .map(ty_from_parse)
+                        .collect::<Result<Vec<_>>>()?,
+                    method_const_args: Vec::new(),
+                })
+            } else if !method_type_args.is_empty() || !method_const_args.is_empty() {
                 return Err(ConvertError::Unsupported {
                     span: ty.span(),
                     note: format!(
@@ -970,11 +988,14 @@ fn fn_path(p: &parse::FnPath) -> Result<ir::FnPath> {
                         ty, method
                     ),
                 });
+            } else {
+                Ok(ir::FnPath::TypeMethod {
+                    ty: ty.to_string(),
+                    method: method.to_string(),
+                    method_type_args: Vec::new(),
+                    method_const_args: Vec::new(),
+                })
             }
-            Ok(ir::FnPath::TypeMethod {
-                ty: ty.to_string(),
-                method: method.to_string(),
-            })
         }
     }
 }

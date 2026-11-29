@@ -2710,12 +2710,21 @@ method turbofish (loud, not silent mangling), turbofish on non-generic
 methods, cross-module method-turbofish heads, turbofish on a trait path,
 and QSelf method arguments.
 
-**Shipped templates fence symbolic method args.** Concrete-argument
+**Shipped templates record runtime method deps.** Concrete-argument
 method-turbofish calls inside shipped template bodies instantiate eagerly
-and rewrite to the instance name; symbolic calls (carrying the enclosing
-template's parameters) are a loud error because the runtime template
-instantiator cannot instantiate generic methods. That fence is the
-remaining gap; runtime method-template instantiation is future work.
+and rewrite to the instance name; symbolic calls map onto the enclosing
+template's parameters on a CONCRETE self type and are recorded as
+`MethodDependency`s (with the shipped call kept in the body): the
+runtime template instantiator substitutes the method template's params
+from the enclosing template's args, names the chunk
+`mangle_method_name(...)` shared with the macro side, rewrites the call
+site, and dedups against provider-compiled instances through the
+wgsl-rs#5 provenance. Same-module instantiations skip the runtime
+entirely (macro-time substitution + discovery + rewrite). v1
+boundaries, each a loud fence or loud assembly error: calls chained
+through a struct template's turbofish (`Wrapper::<T>::…`), method
+turbofish const args, method args not mapping to enclosing params, and
+deeper-than-one-level fn-dep chains inside method chunks.
 
 **Statement macro args substitute toward extensions.** `Stmt::Macro` args
 are opaque token strings invisible to every substitution visitor, but

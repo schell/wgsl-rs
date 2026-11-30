@@ -101,8 +101,10 @@ fn negative_const_substitutes_parenthesized_literal() {
 fn negative_const_in_min_max_clamp() {
     // The motivating use case: `max(min(x, MAX), MIN)` with MIN = -8.
     let call = |name: &str, params: Vec<Expr>| Expr::FnCall {
-        path: FnPath::Ident(name.to_string()),
-        type_args: vec![],
+        path: FnPath::Ident {
+            name: name.to_string(),
+            type_args: vec![],
+        },
         params,
     };
     let body = vec![Stmt::Return(Some(call(

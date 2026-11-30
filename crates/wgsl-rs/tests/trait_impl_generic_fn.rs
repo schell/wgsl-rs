@@ -214,8 +214,10 @@ fn component(out: &str, word: usize) -> ir::Expr {
 /// Builds a `bitcast<T>(expr)` call via the builtin function table.
 fn bitcast(path: &str, expr: ir::Expr) -> ir::Expr {
     ir::Expr::FnCall {
-        path: ir::FnPath::Ident(path.to_string()),
-        type_args: Vec::new(),
+        path: ir::FnPath::Ident {
+            name: path.to_string(),
+            type_args: Vec::new(),
+        },
         params: vec![expr],
     }
 }

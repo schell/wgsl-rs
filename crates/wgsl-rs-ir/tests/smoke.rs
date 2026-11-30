@@ -465,8 +465,10 @@ fn fn_call_translates_builtin_names() {
             block: Block {
                 stmts: vec![Stmt::Expr {
                     expr: Expr::FnCall {
-                        path: FnPath::Ident("inverse_sqrt".to_string()),
-                        type_args: vec![],
+                        path: FnPath::Ident {
+                            name: "inverse_sqrt".to_string(),
+                            type_args: vec![],
+                        },
                         params: vec![ident("x")],
                     },
                     has_semi: false,

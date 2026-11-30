@@ -191,15 +191,17 @@ fn rename_expr(e: &mut Expr, from: &str, to: &str) {
             rename_expr(lhs, from, to);
             rename_type(ty, from, to);
         }
-        Expr::FnCall {
-            path,
-            type_args,
-            params,
-        } => {
+        Expr::FnCall { path, params } => {
             match path {
-                FnPath::Ident(name) => {
-                    if name == from {
-                        *name = to.to_string();
+                FnPath::Ident {
+                    name: called,
+                    type_args,
+                } => {
+                    if called == from {
+                        *called = to.to_string();
+                    }
+                    for ta in type_args.iter_mut() {
+                        rename_type(ta, from, to);
                     }
                 }
                 FnPath::TypeMethod {
@@ -214,9 +216,6 @@ fn rename_expr(e: &mut Expr, from: &str, to: &str) {
                         rename_type(arg, from, to);
                     }
                 }
-            }
-            for ta in type_args {
-                rename_type(ta, from, to);
             }
             for p in params {
                 rename_expr(p, from, to);
@@ -449,11 +448,7 @@ fn sub_expr(e: &mut Expr, s: &HashMap<String, Type>) {
             sub_expr(lhs, s);
             sub_type(ty, s);
         }
-        Expr::FnCall {
-            path,
-            type_args,
-            params,
-        } => {
+        Expr::FnCall { path, params } => {
             // `Type::method()` calls where `Type` is a type param need
             // their `ty` rewritten too. The IR keeps the path as a String,
             // so we convert the concrete substitution to its identifier
@@ -462,22 +457,30 @@ fn sub_expr(e: &mut Expr, s: &HashMap<String, Type>) {
             // are substituted as well: a shipped call like
             // `Counter::add::<T>` inside a template instantiated with
             // `T = u32` becomes a concrete call the method-dep pass can
-            // key on.
-            if let FnPath::TypeMethod {
-                ty,
-                method_type_args,
-                ..
-            } = path
-            {
-                if let Some(concrete) = s.get(ty.as_str()) {
-                    *ty = type_to_ident(concrete);
+            // key on. Every path now owns its arguments, so the
+            // substitution reaches both argument lists on the path.
+            match path {
+                FnPath::Ident { type_args, .. } => {
+                    for ta in type_args.iter_mut() {
+                        sub_type(ta, s);
+                    }
                 }
-                for arg in method_type_args.iter_mut() {
-                    sub_type(arg, s);
+                FnPath::TypeMethod {
+                    ty,
+                    type_args,
+                    method_type_args,
+                    ..
+                } => {
+                    if let Some(concrete) = s.get(ty.as_str()) {
+                        *ty = type_to_ident(concrete);
+                    }
+                    for ta in type_args.iter_mut() {
+                        sub_type(ta, s);
+                    }
+                    for arg in method_type_args.iter_mut() {
+                        sub_type(arg, s);
+                    }
                 }
-            }
-            for ta in type_args {
-                sub_type(ta, s);
             }
             for p in params {
                 sub_expr(p, s);
@@ -922,20 +925,22 @@ fn sub_expr_const(e: &mut Expr, consts: &HashMap<String, ConstValue>) {
             sub_expr_const(lhs, consts);
             sub_type_const(ty, consts);
         }
-        Expr::FnCall {
-            path: _,
-            type_args,
-            params,
-        } => {
+        Expr::FnCall { path, params } => {
             // Note: do NOT rewrite `FnPath::TypeMethod.ty` here — that's
             // a type name, not a const-param reference. Const
             // substitution targets only bare `Expr::Ident` nodes (e.g.
             // `N` in an array length `[u32; N]`), which are handled at the
             // top of `sub_expr_const`. Rewriting type/method paths here
             // would corrupt them if a type name happened to match a
-            // const-param name.
-            for ta in type_args {
-                sub_type_const(ta, consts);
+            // const-param name. The paths' type-argument lists are still
+            // walked: array-length consts can ride in turbofish args
+            // (`foo::<[u32; N]>`).
+            match path {
+                FnPath::Ident { type_args, .. } | FnPath::TypeMethod { type_args, .. } => {
+                    for ta in type_args.iter_mut() {
+                        sub_type_const(ta, consts);
+                    }
+                }
             }
             for p in params {
                 sub_expr_const(p, consts);
@@ -1236,30 +1241,43 @@ fn rewrite_method_calls_in_type(ty: &mut Type, rewrites: &[(String, String, Stri
 
 fn rewrite_method_calls_in_expr(e: &mut Expr, rewrites: &[(String, String, String)]) {
     match e {
-        Expr::FnCall {
-            path, type_args, ..
-        } => {
-            if let FnPath::TypeMethod {
-                ty,
-                method,
-                method_type_args,
-                method_const_args,
-            } = path
-                && let Some((_, _, instance_name)) = rewrites
-                    .iter()
-                    .find(|(spec_ty, spec_method, _)| spec_ty == ty && spec_method == method)
-            {
-                // Clear the borrowed fields before the path is replaced:
-                // the arg vecs live inside the path (the E0506 pattern the
-                // macro-side rewrites hit too).
-                let instance_name = instance_name.clone();
-                method_type_args.clear();
-                method_const_args.clear();
-                type_args.clear();
-                *path = FnPath::Ident(instance_name);
+        Expr::FnCall { path, params: _ } => {
+            // The rewrite targets a matched (ty, method) call: the path is
+            // replaced by a plain instance-name ident with every argument
+            // list cleared (the E0506 pattern the macro-side rewrites hit
+            // too - clear the borrowed vecs before touching the path).
+            let rewrite = match path {
+                FnPath::TypeMethod {
+                    ty,
+                    method,
+                    method_type_args,
+                    method_const_args,
+                    type_args,
+                    ..
+                } => {
+                    let instance_name = rewrites
+                        .iter()
+                        .find(|(spec_ty, spec_method, _)| spec_ty == ty && spec_method == method)
+                        .map(|(_, _, instance_name)| instance_name.clone());
+                    if instance_name.is_some() {
+                        method_type_args.clear();
+                        method_const_args.clear();
+                        type_args.clear();
+                    }
+                    instance_name
+                }
+                _ => None,
+            };
+            if let Some(instance_name) = rewrite {
+                *path = FnPath::Ident {
+                    name: instance_name,
+                    type_args: Vec::new(),
+                };
             }
-            for ta in type_args.iter_mut() {
-                rewrite_method_calls_in_type(ta, rewrites);
+            if let FnPath::TypeMethod { type_args, .. } = path {
+                for ta in type_args.iter_mut() {
+                    rewrite_method_calls_in_type(ta, rewrites);
+                }
             }
         }
         Expr::Array { elems } => {
@@ -1424,30 +1442,38 @@ fn ref_expr(e: &Expr, t: &HashSet<String>) -> Option<UnresolvedTemplateRef> {
                 .and_then(|args| args.iter().find_map(|a| ref_expr(a, t)))
         }),
         Expr::Cast { lhs, ty } => ref_expr(lhs, t).or_else(|| ref_type(ty, t)),
-        Expr::FnCall {
-            path,
-            type_args,
-            params,
-        } => {
+        Expr::FnCall { path, params } => {
             let direct = match path {
-                FnPath::Ident(name) if type_args.is_empty() && t.contains(name.as_str()) => {
+                FnPath::Ident { name, type_args }
+                    if type_args.is_empty() && t.contains(name.as_str()) =>
+                {
                     Some(UnresolvedTemplateRef {
-                        template: name.to_string(),
+                        template: name.clone(),
                         member: None,
                         has_type_args: false,
                     })
                 }
-                FnPath::TypeMethod { ty, method, .. } if t.contains(ty.as_str()) => {
-                    Some(UnresolvedTemplateRef {
-                        template: ty.to_string(),
-                        member: Some(method.to_string()),
-                        has_type_args: !type_args.is_empty(),
-                    })
-                }
+                FnPath::TypeMethod {
+                    ty,
+                    method,
+                    method_type_args,
+                    ..
+                } if t.contains(ty.as_str()) => Some(UnresolvedTemplateRef {
+                    template: ty.clone(),
+                    member: Some(method.clone()),
+                    has_type_args: !method_type_args.is_empty(),
+                }),
                 _ => None,
             };
             direct
-                .or_else(|| type_args.iter().find_map(|ta| ref_type(ta, t)))
+                .or_else(|| match path {
+                    FnPath::Ident { type_args, .. } => {
+                        type_args.iter().find_map(|ta| ref_type(ta, t))
+                    }
+                    FnPath::TypeMethod { type_args, .. } => {
+                        type_args.iter().find_map(|ta| ref_type(ta, t))
+                    }
+                })
                 .or_else(|| params.iter().find_map(|p| ref_expr(p, t)))
         }
         // Bare struct-constructor expressions (`Pair { a, b }`) are a

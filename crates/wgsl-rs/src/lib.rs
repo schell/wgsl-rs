@@ -4618,8 +4618,10 @@ mod test {
                         block: ir::Block {
                             stmts: vec![ir::Stmt::Expr {
                                 expr: ir::Expr::FnCall {
-                                    path: ir::FnPath::Ident("id".to_string()),
-                                    type_args: vec![],
+                                    path: ir::FnPath::Ident {
+                                        name: "id".to_string(),
+                                        type_args: vec![],
+                                    },
                                     params: vec![],
                                 },
                                 has_semi: true,

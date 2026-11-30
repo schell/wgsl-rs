@@ -631,13 +631,28 @@ pub enum UnOp {
 // ===== Expressions =====
 
 /// A function call path: either a free function name or a `Type::method`
-/// path (which is mangled to `Type_method` at render time).
+/// path (which is mangled to `Type_method` at render time). Every path owns
+/// the arguments of each turbofish segment on the call it represents.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FnPath {
-    Ident(String),
+    /// A free-function call path, e.g. `choose::<u32>(..)`: the call's
+    /// type arguments ride on the path (`type_args`), empty for plain
+    /// calls.
+    Ident {
+        name: String,
+        /// The call's turbofish type arguments (`choose::<u32>(..)`).
+        type_args: Vec<Type>,
+    },
+    /// A `Type::method(..)` call path.
     TypeMethod {
         ty: String,
         method: String,
+        /// The struct-segment turbofish arguments
+        /// (`Pair::<f32>::method::<u32>(..)`). Consumed by struct
+        /// instantiation (renamed into `ty` in lockstep) — empty in
+        /// concrete WGSL, where a leftover would render as a bogus suffix
+        /// on the mangled name.
+        type_args: Vec<Type>,
         /// The method segment's own type arguments, preserved for runtime
         /// method-instantiation (wgslrs-17.6): a shipped template body may
         /// carry `Type::method::<T>(...)` calls whose arguments map
@@ -653,6 +668,30 @@ pub enum FnPath {
         /// and stay fenced at the macro crate).
         method_const_args: Vec<ConstValue>,
     },
+}
+
+impl FnPath {
+    /// Attaches the call's type-segment turbofish arguments, keeping every
+    /// argument list owned by the path: the fn-template turbofish on an
+    /// `Ident` call, the struct-segment turbofish on a `TypeMethod` call.
+    pub fn with_type_args(self, type_args: Vec<Type>) -> Self {
+        match self {
+            FnPath::Ident { name, .. } => FnPath::Ident { name, type_args },
+            FnPath::TypeMethod {
+                ty,
+                method,
+                method_type_args,
+                method_const_args,
+                ..
+            } => FnPath::TypeMethod {
+                ty,
+                method,
+                type_args,
+                method_type_args,
+                method_const_args,
+            },
+        }
+    }
 }
 
 /// A struct expression field: `name: expr` or shorthand `name`.
@@ -699,7 +738,6 @@ pub enum Expr {
     },
     FnCall {
         path: FnPath,
-        type_args: Vec<Type>,
         params: Vec<Expr>,
     },
     /// A struct construction expression. Fields are kept by name in the IR;

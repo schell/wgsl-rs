@@ -1360,8 +1360,10 @@ mod binding_visibility {
 
     fn call(name: &str, params: Vec<ir::Expr>) -> ir::Expr {
         ir::Expr::FnCall {
-            path: ir::FnPath::Ident(name.to_string()),
-            type_args: Vec::new(),
+            path: ir::FnPath::Ident {
+                name: name.to_string(),
+                type_args: Vec::new(),
+            },
             params,
         }
     }
@@ -1648,8 +1650,10 @@ mod binding_visibility {
                     path: ir::FnPath::TypeMethod {
                         ty: "Foo".to_string(),
                         method: "read_uniform".to_string(),
+                        type_args: Vec::new(),
+                        method_type_args: Vec::new(),
+                        method_const_args: Vec::new(),
                     },
-                    type_args: Vec::new(),
                     params: Vec::new(),
                 })],
             ),

@@ -889,17 +889,22 @@ pub fn expr_from_parse(e: &parse::Expr) -> Result<ir::Expr> {
             type_args,
             params,
             ..
-        } => ir::Expr::FnCall {
-            path: fn_path(path)?,
-            type_args: type_args
-                .iter()
-                .map(ty_from_parse)
-                .collect::<Result<Vec<_>>>()?,
-            params: params
-                .iter()
-                .map(expr_from_parse)
-                .collect::<Result<Vec<_>>>()?,
-        },
+        } => {
+            // Note: parse `const_args` ride only on rewritten calls at
+            // macro time (`mangle_name` folds them into the instance
+            // ident); the IR keeps no separate slot for them, matching
+            // the pre-refactor behavior. `fn_path` preserves the method
+            // segment's own args, and the call's type-segment args attach
+            // to the path here.
+            let path = fn_path(path)?.with_type_args(converted_call_type_args(type_args)?);
+            ir::Expr::FnCall {
+                path,
+                params: params
+                    .iter()
+                    .map(expr_from_parse)
+                    .collect::<Result<Vec<_>>>()?,
+            }
+        }
         parse::Expr::Struct {
             ident,
             type_args,
@@ -946,9 +951,21 @@ pub fn expr_from_parse(e: &parse::Expr) -> Result<ir::Expr> {
     })
 }
 
+/// Converts the call's type-segment turbofish arguments in one go: they
+/// attach to the converted `FnPath` (which owns every argument list).
+fn converted_call_type_args(type_args: &[parse::Type]) -> Result<Vec<ir::Type>> {
+    type_args
+        .iter()
+        .map(ty_from_parse)
+        .collect::<Result<Vec<_>>>()
+}
+
 fn fn_path(p: &parse::FnPath) -> Result<ir::FnPath> {
     match p {
-        parse::FnPath::Ident(i) => Ok(ir::FnPath::Ident(i.to_string())),
+        parse::FnPath::Ident(i) => Ok(ir::FnPath::Ident {
+            name: i.to_string(),
+            type_args: Vec::new(),
+        }),
         parse::FnPath::TypeMethod {
             ty,
             method,
@@ -974,6 +991,7 @@ fn fn_path(p: &parse::FnPath) -> Result<ir::FnPath> {
                 Ok(ir::FnPath::TypeMethod {
                     ty: ty.to_string(),
                     method: method.to_string(),
+                    type_args: Vec::new(),
                     method_type_args: method_type_args
                         .iter()
                         .map(ty_from_parse)
@@ -992,6 +1010,7 @@ fn fn_path(p: &parse::FnPath) -> Result<ir::FnPath> {
                 Ok(ir::FnPath::TypeMethod {
                     ty: ty.to_string(),
                     method: method.to_string(),
+                    type_args: Vec::new(),
                     method_type_args: Vec::new(),
                     method_const_args: Vec::new(),
                 })

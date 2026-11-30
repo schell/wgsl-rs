@@ -887,26 +887,23 @@ fn write_expr(w: &mut Writer, e: &Expr) {
             write_expr(w, lhs);
             w.write(")");
         }
-        Expr::FnCall {
-            path,
-            type_args,
-            params,
-        } => {
+        Expr::FnCall { path, params } => {
             // Binary-operator builtins (#164): `cmp_eq(a, b)` renders as
             // `(a == b)` instead of a function call. Requires exactly two
             // arguments and no turbofish; anything else falls through to
             // the ordinary call rendering (the macro rejects such calls at
             // parse time, so this is defense in depth).
-            let lowered_as_binop = if let FnPath::Ident(name) = path {
-                if type_args.is_empty() && params.len() == 2 {
+            let lowered_as_binop = match path {
+                FnPath::Ident { type_args, .. } if type_args.is_empty() && params.len() == 2 => {
+                    let FnPath::Ident { name, .. } = path else {
+                        unreachable!("matched Ident above")
+                    };
                     builtin_lookup::lookup_binary_op(name)
-                } else {
-                    None
                 }
-            } else {
-                None
+                _ => None,
             };
-            if let Some(op) = lowered_as_binop {
+            if lowered_as_binop.is_some() {
+                let op = lowered_as_binop.expect("checked Some above");
                 // Spaced to match the Binary arm's rendering.
                 w.write("(");
                 write_expr(w, &params[0]);
@@ -917,10 +914,6 @@ fn write_expr(w: &mut Writer, e: &Expr) {
                 w.write(")");
             } else {
                 write_fn_path(w, path);
-                for ta in type_args {
-                    w.write("_");
-                    write_type(w, ta);
-                }
                 w.write("(");
                 for (i, p) in params.iter().enumerate() {
                     if i > 0 {
@@ -988,15 +981,18 @@ fn write_expr(w: &mut Writer, e: &Expr) {
 
 fn write_fn_path(w: &mut Writer, p: &FnPath) {
     match p {
-        FnPath::Ident(name) => {
-            // Builtin name translation lives here so the IR can stay
-            // semantic.
-            let translated = builtin_lookup::lookup(name).unwrap_or(name);
-            w.write(translated);
+        FnPath::Ident { name, type_args } => {
+            let name = builtin_lookup::lookup(name).unwrap_or(name);
+            w.write(name);
+            for ta in type_args {
+                w.write("_");
+                write_type(w, ta);
+            }
         }
         FnPath::TypeMethod {
             ty,
             method,
+            type_args,
             method_type_args,
             method_const_args,
         } => {
@@ -1032,6 +1028,15 @@ fn write_fn_path(w: &mut Writer, p: &FnPath) {
                 let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
                 let name = mangle(&str_components);
                 w.write(&name);
+            }
+            // Struct-segment turbofish arguments ride after the mangled
+            // name, preserving the pre-refactor suffix-loop shape. In
+            // concrete WGSL these are always empty (struct instantiation
+            // folds them into `ty`); a leftover here renders a name that
+            // WGSL validation rejects loudly.
+            for ta in type_args {
+                w.write("_");
+                write_type(w, ta);
             }
         }
     }
@@ -1487,10 +1492,10 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "Vec2f".to_string(),
                 method: "from_array".to_string(),
+                type_args: Vec::new(),
                 method_type_args: Vec::new(),
                 method_const_args: Vec::new(),
             },
-            type_args: vec![],
             params: vec![],
         };
         assert_eq!(render_expr(&e), "vec2f__1from_array()");
@@ -1499,10 +1504,10 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "Mat2x3f".to_string(),
                 method: "zero".to_string(),
+                type_args: Vec::new(),
                 method_type_args: Vec::new(),
                 method_const_args: Vec::new(),
             },
-            type_args: vec![],
             params: vec![],
         };
         assert_eq!(render_expr(&e), "mat2x3f_zero()");
@@ -1516,10 +1521,10 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "MyStruct".to_string(),
                 method: "get".to_string(),
+                type_args: Vec::new(),
                 method_type_args: Vec::new(),
                 method_const_args: Vec::new(),
             },
-            type_args: vec![],
             params: vec![],
         };
         assert_eq!(render_expr(&e), "MyStruct_get()");
@@ -1529,10 +1534,10 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "MyVec3f".to_string(),
                 method: "get".to_string(),
+                type_args: Vec::new(),
                 method_type_args: Vec::new(),
                 method_const_args: Vec::new(),
             },
-            type_args: vec![],
             params: vec![],
         };
         assert_eq!(render_expr(&e), "MyVec3f_get()");

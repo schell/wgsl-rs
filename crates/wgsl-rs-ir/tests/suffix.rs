@@ -662,8 +662,10 @@ fn for_bounds_get_loop_var_type() {
 
 fn call(name: &str, params: Vec<Expr>) -> Expr {
     Expr::FnCall {
-        path: FnPath::Ident(name.to_string()),
-        type_args: vec![],
+        path: FnPath::Ident {
+            name: name.to_string(),
+            type_args: vec![],
+        },
         params,
     }
 }
@@ -673,10 +675,10 @@ fn method_call(ty: &str, method: &str, params: Vec<Expr>) -> Expr {
         path: FnPath::TypeMethod {
             ty: ty.to_string(),
             method: method.to_string(),
+            type_args: vec![],
             method_type_args: Vec::new(),
             method_const_args: Vec::new(),
         },
-        type_args: vec![],
         params,
     }
 }
@@ -2315,8 +2317,10 @@ fn turbofish_vector_constructor_registers_vector_type() {
                 "v",
                 None,
                 Some(Expr::FnCall {
-                    path: FnPath::Ident("vec4".to_string()),
-                    type_args: vec![u32_ty()],
+                    path: FnPath::Ident {
+                        name: "vec4".to_string(),
+                        type_args: vec![u32_ty()],
+                    },
                     params: vec![bare_int("0"), bare_int("0"), bare_int("0"), bare_int("0")],
                 }),
             ),

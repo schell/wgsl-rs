@@ -773,18 +773,12 @@ fn expr(p: &TokenStream, e: &ir::Expr) -> TokenStream {
                 }
             }
         }
-        ir::Expr::FnCall {
-            path,
-            type_args,
-            params,
-        } => {
+        ir::Expr::FnCall { path, params } => {
             let path = fn_path(p, path);
-            let tas = type_args.iter().map(|t| ty(p, t));
             let prms = params.iter().map(|e| expr(p, e));
             quote! {
                 #p::Expr::FnCall {
                     path: #path,
-                    type_args: ::std::vec![#(#tas),*],
                     params: ::std::vec![#(#prms),*],
                 }
             }
@@ -849,15 +843,23 @@ fn expr(p: &TokenStream, e: &ir::Expr) -> TokenStream {
 
 fn fn_path(p: &TokenStream, path: &ir::FnPath) -> TokenStream {
     match path {
-        ir::FnPath::Ident(name) => {
-            quote! { #p::FnPath::Ident(::std::string::String::from(#name)) }
+        ir::FnPath::Ident { name, type_args } => {
+            let tas = type_args.iter().map(|t| ty(p, t));
+            quote! {
+                #p::FnPath::Ident {
+                    name: ::std::string::String::from(#name),
+                    type_args: ::std::vec![#(#tas),*],
+                }
+            }
         }
         ir::FnPath::TypeMethod {
             ty: t,
             method,
+            type_args: struct_type_args,
             method_type_args,
             method_const_args,
         } => {
+            let struct_tas = struct_type_args.iter().map(|t| ty(p, t));
             let type_args_tokens: Vec<TokenStream> =
                 method_type_args.iter().map(|arg| ty(p, arg)).collect();
             let const_args_tokens: Vec<TokenStream> = method_const_args
@@ -868,6 +870,7 @@ fn fn_path(p: &TokenStream, path: &ir::FnPath) -> TokenStream {
                 #p::FnPath::TypeMethod {
                     ty: ::std::string::String::from(#t),
                     method: ::std::string::String::from(#method),
+                    type_args: ::std::vec![#(#struct_tas),*],
                     method_type_args: ::std::vec![#(#type_args_tokens),*],
                     method_const_args: ::std::vec![#(#const_args_tokens),*],
                 }

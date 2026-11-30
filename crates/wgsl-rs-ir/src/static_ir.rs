@@ -266,10 +266,14 @@ impl<'a> From<&StaticLit<'a>> for Lit {
 /// Borrowed mirror of [`FnPath`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StaticFnPath<'a> {
-    Ident(&'a str),
+    Ident {
+        name: &'a str,
+        type_args: &'a [StaticType<'a>],
+    },
     TypeMethod {
         ty: &'a str,
         method: &'a str,
+        type_args: &'a [StaticType<'a>],
         method_type_args: &'a [StaticType<'a>],
         method_const_args: &'a [ConstValue],
     },
@@ -279,15 +283,20 @@ pub enum StaticFnPath<'a> {
 impl<'a> From<&StaticFnPath<'a>> for FnPath {
     fn from(s: &StaticFnPath<'a>) -> Self {
         match s {
-            StaticFnPath::Ident(name) => FnPath::Ident(name.to_string()),
+            StaticFnPath::Ident { name, type_args } => FnPath::Ident {
+                name: name.to_string(),
+                type_args: conv(type_args),
+            },
             StaticFnPath::TypeMethod {
                 ty,
                 method,
+                type_args,
                 method_type_args,
                 method_const_args,
             } => FnPath::TypeMethod {
                 ty: ty.to_string(),
                 method: method.to_string(),
+                type_args: conv(type_args),
                 method_type_args: conv(method_type_args),
                 method_const_args: method_const_args.to_vec(),
             },
@@ -345,7 +354,6 @@ pub enum StaticExpr<'a> {
     },
     FnCall {
         path: StaticFnPath<'a>,
-        type_args: &'a [StaticType<'a>],
         params: &'a [StaticExpr<'a>],
     },
     Struct {
@@ -402,13 +410,8 @@ impl<'a> From<&StaticExpr<'a>> for Expr {
                 lhs: Box::new(Expr::from(*lhs)),
                 ty: Box::new(Type::from(*ty)),
             },
-            StaticExpr::FnCall {
-                path,
-                type_args,
-                params,
-            } => Expr::FnCall {
+            StaticExpr::FnCall { path, params } => Expr::FnCall {
                 path: FnPath::from(path),
-                type_args: conv(type_args),
                 params: conv(params),
             },
             StaticExpr::Struct {
@@ -1717,8 +1720,10 @@ mod tests {
         stmts.push(Stmt::Assignment {
             lhs: ident("v"),
             rhs: Expr::FnCall {
-                path: FnPath::Ident("max".into()),
-                type_args: vec![],
+                path: FnPath::Ident {
+                    name: "max".into(),
+                    type_args: vec![],
+                },
                 params: vec![ident("v"), ident("w")],
             },
         });
@@ -1728,10 +1733,10 @@ mod tests {
                 path: FnPath::TypeMethod {
                     ty: "MyType".into(),
                     method: "get".into(),
+                    type_args: vec![scalar(ScalarType::F32)],
                     method_type_args: [].into(),
                     method_const_args: [].into(),
                 },
-                type_args: vec![scalar(ScalarType::F32)],
                 params: vec![],
             },
         });
@@ -2313,13 +2318,8 @@ mod tests {
                 lhs: leak_box(to_static_expr(lhs)),
                 ty: leak_box(to_static_type(ty)),
             },
-            Expr::FnCall {
-                path,
-                type_args,
-                params,
-            } => StaticExpr::FnCall {
+            Expr::FnCall { path, params } => StaticExpr::FnCall {
                 path: to_static_fn_path(path),
-                type_args: leak_slice(type_args.iter().map(to_static_type).collect()),
                 params: leak_slice(params.iter().map(to_static_expr).collect()),
             },
             Expr::Struct {
@@ -2362,15 +2362,20 @@ mod tests {
 
     fn to_static_fn_path(path: &FnPath) -> StaticFnPath<'static> {
         match path {
-            FnPath::Ident(name) => StaticFnPath::Ident(leak_str(name)),
+            FnPath::Ident { name, type_args } => StaticFnPath::Ident {
+                name: leak_str(name),
+                type_args: leak_slice(type_args.iter().map(to_static_type).collect()),
+            },
             FnPath::TypeMethod {
                 ty,
                 method,
+                type_args,
                 method_type_args,
                 method_const_args,
             } => StaticFnPath::TypeMethod {
                 ty: leak_str(ty),
                 method: leak_str(method),
+                type_args: leak_slice(type_args.iter().map(to_static_type).collect()),
                 method_type_args: leak_slice(method_type_args.iter().map(to_static_type).collect()),
                 method_const_args: leak_slice(method_const_args.to_vec()),
             },

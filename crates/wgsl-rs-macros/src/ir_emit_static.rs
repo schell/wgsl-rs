@@ -486,9 +486,46 @@ fn static_lit(p: &TokenStream, l: &ir::Lit) -> TokenStream {
 
 fn static_fn_path(p: &TokenStream, f: &ir::FnPath) -> TokenStream {
     match f {
-        ir::FnPath::Ident(name) => quote! { #p::static_ir::StaticFnPath::Ident(#name) },
-        ir::FnPath::TypeMethod { ty, method } => {
-            quote! { #p::static_ir::StaticFnPath::TypeMethod { ty: #ty, method: #method } }
+        ir::FnPath::Ident { name, type_args } => {
+            let ta: Vec<_> = type_args.iter().map(|t| static_type(p, t)).collect();
+            quote! {
+                #p::static_ir::StaticFnPath::Ident {
+                    name: #name,
+                    type_args: &[#(#ta),*],
+                }
+            }
+        }
+        ir::FnPath::TypeMethod {
+            ty,
+            method,
+            type_args: struct_type_args,
+            method_type_args,
+            method_const_args,
+        } => {
+            let static_struct_type_args: Vec<_> =
+                struct_type_args.iter().map(|t| static_type(p, t)).collect();
+            let static_type_args: Vec<TokenStream> = method_type_args
+                .iter()
+                .map(|arg| static_type(p, arg))
+                .collect();
+            let static_const_args: Vec<TokenStream> = method_const_args
+                .iter()
+                .map(|value| match value {
+                    ir::ConstValue::Int(n) => {
+                        quote! { #p::ConstValue::Int(#n) }
+                    }
+                    ir::ConstValue::Bool(b) => {
+                        quote! { #p::ConstValue::Bool(#b) }
+                    }
+                })
+                .collect();
+            quote! { #p::static_ir::StaticFnPath::TypeMethod {
+                ty: #ty,
+                method: #method,
+                type_args: &[#(#static_struct_type_args),*],
+                method_type_args: &[#(#static_type_args),*],
+                method_const_args: &[#(#static_const_args),*],
+            } }
         }
     }
 }
@@ -555,18 +592,12 @@ fn static_expr(p: &TokenStream, e: &ir::Expr) -> TokenStream {
             let t = static_type(p, ty);
             quote! { #p::static_ir::StaticExpr::Cast { lhs: &#l, ty: &#t } }
         }
-        ir::Expr::FnCall {
-            path,
-            type_args,
-            params,
-        } => {
+        ir::Expr::FnCall { path, params } => {
             let pt = static_fn_path(p, path);
-            let ta: Vec<_> = type_args.iter().map(|t| static_type(p, t)).collect();
             let ps: Vec<_> = params.iter().map(|e| static_expr(p, e)).collect();
             quote! {
                 #p::static_ir::StaticExpr::FnCall {
                     path: #pt,
-                    type_args: &[#(#ta),*],
                     params: &[#(#ps),*],
                 }
             }

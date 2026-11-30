@@ -145,6 +145,19 @@ impl From<SourceError<'_>> for Error {
                 member,
                 has_type_args,
             },
+            SourceError::CollidingInstance {
+                source_name,
+                template_name,
+                mangled_type_args,
+                ..
+            } => Error::TemplateResolution {
+                template_name: format!(
+                    "{template_name} (colliding assembly: source '{source_name}' already defines \
+                     '{mangled_type_args:?}')"
+                ),
+                mangled_type_args,
+                available: Vec::new(),
+            },
         }
     }
 }
@@ -463,10 +476,10 @@ fn collect_refs_in_expr(refs: &mut FnRefs, expr: &ir::Expr) {
             // mangled render names, matching how impl methods are
             // keyed in the call graph.
             match path {
-                ir::FnPath::Ident(name) => {
+                ir::FnPath::Ident { name, .. } => {
                     refs.callees.insert(name.clone());
                 }
-                ir::FnPath::TypeMethod { ty, method } => {
+                ir::FnPath::TypeMethod { ty, method, .. } => {
                     refs.callees.insert(ir::mangle::mangle(&[ty, method]));
                 }
             }
@@ -767,8 +780,10 @@ mod stage_analysis {
 
     fn call(name: &str, params: Vec<ir::Expr>) -> ir::Expr {
         ir::Expr::FnCall {
-            path: ir::FnPath::Ident(name.to_string()),
-            type_args: Vec::new(),
+            path: ir::FnPath::Ident {
+                name: name.to_string(),
+                type_args: Vec::new(),
+            },
             params,
         }
     }
@@ -1009,8 +1024,10 @@ mod stage_analysis {
                     path: ir::FnPath::TypeMethod {
                         ty: "Foo".to_string(),
                         method: "read_uniform".to_string(),
+                        type_args: Vec::new(),
+                        method_type_args: Vec::new(),
+                        method_const_args: Vec::new(),
                     },
-                    type_args: Vec::new(),
                     params: Vec::new(),
                 })],
             ),

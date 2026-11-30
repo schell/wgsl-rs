@@ -122,8 +122,9 @@ from a fragment entry point, not just the entry point itself.
 
 Generic free functions are monomorphized at macro time. Turbofish syntax is required at call
 sites (e.g., `foo::<f32>(x)`). Trait bounds are Rust-only and stripped from WGSL output.
-Supports transitive generic calls, multiple type parameters, and deduplication. Generic impl
-methods and entry points are explicitly rejected (MVP scope).
+Supports transitive generic calls, multiple type parameters, and deduplication. Generic entry
+points stay explicitly rejected (that half of the MVP scope is still in force). Generic impl
+methods were rejected here too; they now parse and monomorphize — see the 2026-11-29 entry.
 
 ### 2026-04-17: Generic struct monomorphization
 
@@ -2678,3 +2679,56 @@ mangled globals, after which a value-holding local looks like a plain
 ident and the check would silently fail open. It now runs immediately
 after parsing. Pack-bindings derefs were invisible in the old ordering
 exactly because statics had no lowering step at binding sites.
+
+### 2026-11-29: Generic impl methods monomorphize at macro time
+
+**Problem.** The 2026-04-08 MVP scope kept a parse rejection on impl methods
+that declare their own type/const parameters, so helper-heavy crates
+(crabslab-style impls over resource packs that read a slab) had to
+hand-stamp per-type reads. The rejection also blocked the static
+approximation of wgpu's unsupported `unrestricted_pointer_parameters`:
+pack parameters are elided from WGSL signatures, so a monomorphized
+generic method reading the pack's storage global directly is exactly the
+specialization shape pointer-passing would have provided.
+
+**Decision.** Methods declare their own generics like free functions. The
+parse lift accepts type and const parameters on impl methods whose self
+type is concrete AND on generic impl blocks
+(`impl<T> Pair<T> { fn my_func<X>(..) }` — a user-approved scope revision
+that superseded the planned generic-impl rejection from the parse lift).
+Trait bounds and where clauses stay Rust-only, as with free functions.
+Monomorphization stamps instances at macro time from method-segment
+turbofish call sites, keyed by `(mangled self type, method name)`, named
+via `mangle_method_name` shared with the call-site rewrite so
+definitions and calls match byte-for-byte; `Self` resolves at
+instantiation.
+
+**Call syntax.** The turbofish belongs on the METHOD segment
+(`Type::method::<T>()`), and struct-level + method-level turbofish are
+distinct (their arguments never merge). What still rejects: missing
+method turbofish (loud, not silent mangling), turbofish on non-generic
+methods, cross-module method-turbofish heads, turbofish on a trait path,
+and QSelf method arguments.
+
+**Shipped templates record runtime method deps.** Concrete-argument
+method-turbofish calls inside shipped template bodies instantiate eagerly
+and rewrite to the instance name; symbolic calls map onto the enclosing
+template's parameters on a CONCRETE self type and are recorded as
+`MethodDependency`s (with the shipped call kept in the body): the
+runtime template instantiator substitutes the method template's params
+from the enclosing template's args, names the chunk
+`mangle_method_name(...)` shared with the macro side, rewrites the call
+site, and dedups against provider-compiled instances through the
+wgsl-rs#5 provenance. Same-module instantiations skip the runtime
+entirely (macro-time substitution + discovery + rewrite). v1
+boundaries, each a loud fence or loud assembly error: calls chained
+through a struct template's turbofish (`Wrapper::<T>::…`), method
+turbofish const args, method args not mapping to enclosing params, and
+deeper-than-one-level fn-dep chains inside method chunks.
+
+**Statement macro args substitute toward extensions.** `Stmt::Macro` args
+are opaque token strings invisible to every substitution visitor, but
+method and type substitution now re-tokenize them and replace parameter
+identifiers with concrete spellings, so extensions like crabslab's
+`slab_read!(T, ..)` receive substituted args (which use the WGSL alias
+spelling, e.g. `vec4f`).

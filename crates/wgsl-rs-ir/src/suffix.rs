@@ -550,14 +550,10 @@ impl TypeEnv {
             // argument's type; user functions yield their declared
             // return type. User signatures shadow builtins, matching
             // the walk order.
-            Expr::FnCall {
-                path,
-                type_args,
-                params,
-            } => {
+            Expr::FnCall { path, params } => {
                 let callee = match path {
-                    FnPath::Ident(name) => name.clone(),
-                    FnPath::TypeMethod { ty, method } => mangle(&[ty, method]),
+                    FnPath::Ident { name, .. } => name.clone(),
+                    FnPath::TypeMethod { ty, method, .. } => mangle(&[ty, method]),
                 };
                 if let Some(sig) = self.fn_sigs.get(&callee) {
                     sig.ret.clone()
@@ -568,7 +564,7 @@ impl TypeEnv {
                     value_indices
                         .iter()
                         .find_map(|&i| params.get(i).and_then(|p| self.infer(p)))
-                } else if let Some((elements, scalar)) = vec_ctor_shape(&callee, type_args) {
+                } else if let Some((elements, scalar)) = self.vec_ctor_shape_from(path, &callee) {
                     Some(Type::Vector {
                         elements,
                         scalar_ty: Some(scalar),
@@ -606,6 +602,25 @@ impl TypeEnv {
                 elem: Box::new(elem),
             }),
         }
+    }
+
+    /// Resolve the declared type of `field` on struct `name`,
+    /// substituting the struct's type parameters positionally from
+    /// `type_args`.
+    /// The call's type-segment turbofish arguments, wherever the path
+    /// keeps them (the fn/template turbofish on an `Ident` call; the
+    /// struct-segment turbofish on a `TypeMethod` call). Vector
+    /// constructors built with an explicit `vecN<T>` type argument carry
+    /// it in these arguments.
+    fn call_type_args<'p>(&self, path: &'p FnPath) -> &'p [Type] {
+        match path {
+            FnPath::Ident { type_args, .. } | FnPath::TypeMethod { type_args, .. } => type_args,
+        }
+    }
+
+    /// `vec_ctor_shape` over the path's owned type arguments.
+    fn vec_ctor_shape_from(&self, path: &FnPath, callee: &str) -> Option<(u8, ScalarType)> {
+        vec_ctor_shape(callee, self.call_type_args(path))
     }
 
     /// Resolve the declared type of `field` on struct `name`,
@@ -949,16 +964,13 @@ impl SuffixPass {
     /// vector constructors carry their element type in the name, and
     /// same-type builtins (`select`, `min`/`max`, `clamp`) propagate one
     /// shared value type across their value arguments.
-    fn walk_fn_call(
-        &mut self,
-        path: &FnPath,
-        type_args: &[Type],
-        params: &mut [Expr],
-        expected: Option<&Type>,
-    ) {
+    fn walk_fn_call(&mut self, path: &FnPath, params: &mut [Expr], expected: Option<&Type>) {
         let callee = match path {
-            FnPath::Ident(name) => name.clone(),
-            FnPath::TypeMethod { ty, method } => mangle(&[ty, method]),
+            FnPath::Ident { name, .. } => name.clone(),
+            FnPath::TypeMethod { ty, method, .. } => mangle(&[ty, method]),
+        };
+        let type_args = match path {
+            FnPath::Ident { type_args, .. } | FnPath::TypeMethod { type_args, .. } => type_args,
         };
         if let Some(sig) = self.env.fn_sigs.get(&callee).cloned() {
             for (i, arg) in params.iter_mut().enumerate() {
@@ -1102,11 +1114,7 @@ impl SuffixPass {
                     }
                 }
             }
-            Expr::FnCall {
-                path,
-                type_args,
-                params,
-            } => self.walk_fn_call(path, type_args, params, expected),
+            Expr::FnCall { path, params } => self.walk_fn_call(path, params, expected),
             Expr::Unary { op, expr } => {
                 // `!` (logical not), bitwise complement, and negation
                 // preserve the operand type, so the expectation flows

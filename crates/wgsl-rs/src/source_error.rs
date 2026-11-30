@@ -61,6 +61,27 @@ pub enum SourceError<'a> {
         /// generic context).
         has_type_args: bool,
     },
+    /// A runtime template instantiation would emit a name that an
+    /// already-assembled source chunk defines as an unrelated item
+    /// (wgsl-rs#5).
+    ///
+    /// The same mangled name is only silently deduplicated when the
+    /// defining chunk compiled it from this very template (macro-time
+    /// provenance, recorded per source in `Source::compiled_instances`);
+    /// any other name match is a coincidence, and skipping it silently
+    /// would retarget the rewritten call at the wrong definition.
+    CollidingInstance {
+        /// Name of the source whose template is being instantiated.
+        source_name: String,
+        /// The template being instantiated.
+        template_name: String,
+        /// The instantiation's mangled type arguments.
+        mangled_type_args: Vec<String>,
+        /// The colliding item's name.
+        item_name: String,
+        /// The assembled chunk that already defines the name.
+        colliding_source_name: String,
+    },
 }
 
 impl<'a> std::fmt::Display for SourceError<'a> {
@@ -128,6 +149,22 @@ impl<'a> std::fmt::Display for SourceError<'a> {
                          '{template_name}::<ConcreteType>::…'",
                     )
                 }
+            }
+            SourceError::CollidingInstance {
+                source_name,
+                template_name,
+                mangled_type_args,
+                item_name,
+                colliding_source_name,
+            } => {
+                write!(
+                    f,
+                    "instantiating template '{template_name}' of source '{source_name}' for type \
+                     args {mangled_type_args:?} would emit '{item_name}', but source \
+                     '{colliding_source_name}' already defines '{item_name}' as a different item; \
+                     rename one of the two (instances the same source compiled from this template \
+                     are deduplicated automatically)"
+                )
             }
         }
     }

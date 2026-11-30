@@ -777,7 +777,8 @@ fn scalar_short(s: ScalarType) -> &'static str {
     }
 }
 
-fn address_space_name(a: AddressSpace) -> &'static str {
+/// The WGSL address-space keyword for a pointer type's address space.
+pub(crate) fn address_space_name(a: AddressSpace) -> &'static str {
     match a {
         AddressSpace::Function => "function",
         AddressSpace::Private => "private",
@@ -785,7 +786,8 @@ fn address_space_name(a: AddressSpace) -> &'static str {
     }
 }
 
-fn texture_kind_name(k: TextureKind) -> &'static str {
+/// The WGSL name of a sampled texture kind (`texture_2d`, ...).
+pub(crate) fn texture_kind_name(k: TextureKind) -> &'static str {
     match k {
         TextureKind::Texture1D => "texture_1d",
         TextureKind::Texture2D => "texture_2d",
@@ -797,7 +799,8 @@ fn texture_kind_name(k: TextureKind) -> &'static str {
     }
 }
 
-fn texture_depth_kind_name(k: TextureDepthKind) -> &'static str {
+/// The WGSL name of a depth texture kind (`texture_depth_2d`, ...).
+pub(crate) fn texture_depth_kind_name(k: TextureDepthKind) -> &'static str {
     match k {
         TextureDepthKind::Depth2D => "texture_depth_2d",
         TextureDepthKind::Depth2DArray => "texture_depth_2d_array",
@@ -887,24 +890,20 @@ fn write_expr(w: &mut Writer, e: &Expr) {
             write_expr(w, lhs);
             w.write(")");
         }
-        Expr::FnCall {
-            path,
-            type_args,
-            params,
-        } => {
+        Expr::FnCall { path, params } => {
             // Binary-operator builtins (#164): `cmp_eq(a, b)` renders as
             // `(a == b)` instead of a function call. Requires exactly two
             // arguments and no turbofish; anything else falls through to
             // the ordinary call rendering (the macro rejects such calls at
             // parse time, so this is defense in depth).
-            let lowered_as_binop = if let FnPath::Ident(name) = path {
-                if type_args.is_empty() && params.len() == 2 {
+            let lowered_as_binop = match path {
+                FnPath::Ident { type_args, .. } if type_args.is_empty() && params.len() == 2 => {
+                    let FnPath::Ident { name, .. } = path else {
+                        unreachable!("matched Ident above")
+                    };
                     builtin_lookup::lookup_binary_op(name)
-                } else {
-                    None
                 }
-            } else {
-                None
+                _ => None,
             };
             if let Some(op) = lowered_as_binop {
                 // Spaced to match the Binary arm's rendering.
@@ -917,10 +916,6 @@ fn write_expr(w: &mut Writer, e: &Expr) {
                 w.write(")");
             } else {
                 write_fn_path(w, path);
-                for ta in type_args {
-                    w.write("_");
-                    write_type(w, ta);
-                }
                 w.write("(");
                 for (i, p) in params.iter().enumerate() {
                     if i > 0 {
@@ -988,13 +983,21 @@ fn write_expr(w: &mut Writer, e: &Expr) {
 
 fn write_fn_path(w: &mut Writer, p: &FnPath) {
     match p {
-        FnPath::Ident(name) => {
-            // Builtin name translation lives here so the IR can stay
-            // semantic.
-            let translated = builtin_lookup::lookup(name).unwrap_or(name);
-            w.write(translated);
+        FnPath::Ident { name, type_args } => {
+            let name = builtin_lookup::lookup(name).unwrap_or(name);
+            w.write(name);
+            for ta in type_args {
+                w.write("_");
+                write_type(w, ta);
+            }
         }
-        FnPath::TypeMethod { ty, method } => {
+        FnPath::TypeMethod {
+            ty,
+            method,
+            type_args,
+            method_type_args,
+            method_const_args,
+        } => {
             // Resolve written Rust spellings (`Vec2f`) to the WGSL
             // predeclared name (`vec2f`) before mangling, so call sites
             // match the definition-side mangling (`mangle_type` prefixes
@@ -1003,8 +1006,52 @@ fn write_fn_path(w: &mut Writer, p: &FnPath) {
             // passes through the macro crate, so this resolution must
             // live here (wgsl-rs#230).
             let ty = builtin_lookup::lookup_type_name(ty).unwrap_or(ty);
-            w.write(&mangle(&[ty, method]));
+            if method_type_args.is_empty() && method_const_args.is_empty() {
+                w.write(&mangle(&[ty, method]));
+            } else {
+                // Method-level generic arguments preserved for runtime
+                // method-instantiation (wgslrs-17.6): compose the instance
+                // name from the (possibly substituted) args, exactly the
+                // component list the macro-side `mangle_method_name` uses.
+                // Symbolic args render placeholder names — this only ever
+                // reaches WGSL if a call that should have been rewritten
+                // (at macro time or by the runtime instantiator) was not,
+                // and WGSL validation fails loudly on the un-mangled name.
+                let mut components: Vec<String> =
+                    Vec::with_capacity(2 + method_type_args.len() + method_const_args.len());
+                components.push(ty.to_string());
+                components.push(method.to_string());
+                for arg in method_type_args {
+                    components.push(type_to_ident(arg));
+                }
+                for value in method_const_args {
+                    components.push(const_value_to_ident(value));
+                }
+                let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
+                let name = mangle(&str_components);
+                w.write(&name);
+            }
+            // Struct-segment turbofish arguments ride after the mangled
+            // name, preserving the pre-refactor suffix-loop shape. In
+            // concrete WGSL these are always empty (struct instantiation
+            // folds them into `ty`); a leftover here renders a name that
+            // WGSL validation rejects loudly.
+            for ta in type_args {
+                w.write("_");
+                write_type(w, ta);
+            }
         }
+    }
+}
+
+/// Mangles a const value the way the macro-side `mangle_const_value`
+/// does: negative ints with an `n` prefix (a `-` cannot appear in a WGSL
+/// identifier), bools spelled `true`/`false` (wgslrs-17.6).
+fn const_value_to_ident(value: &ConstValue) -> String {
+    match value {
+        ConstValue::Int(n) if *n < 0 => format!("n{}", n.unsigned_abs()),
+        ConstValue::Int(n) => n.to_string(),
+        ConstValue::Bool(b) => b.to_string(),
     }
 }
 
@@ -1447,8 +1494,10 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "Vec2f".to_string(),
                 method: "from_array".to_string(),
+                type_args: Vec::new(),
+                method_type_args: Vec::new(),
+                method_const_args: Vec::new(),
             },
-            type_args: vec![],
             params: vec![],
         };
         assert_eq!(render_expr(&e), "vec2f__1from_array()");
@@ -1457,8 +1506,10 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "Mat2x3f".to_string(),
                 method: "zero".to_string(),
+                type_args: Vec::new(),
+                method_type_args: Vec::new(),
+                method_const_args: Vec::new(),
             },
-            type_args: vec![],
             params: vec![],
         };
         assert_eq!(render_expr(&e), "mat2x3f_zero()");
@@ -1472,8 +1523,10 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "MyStruct".to_string(),
                 method: "get".to_string(),
+                type_args: Vec::new(),
+                method_type_args: Vec::new(),
+                method_const_args: Vec::new(),
             },
-            type_args: vec![],
             params: vec![],
         };
         assert_eq!(render_expr(&e), "MyStruct_get()");
@@ -1483,8 +1536,10 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "MyVec3f".to_string(),
                 method: "get".to_string(),
+                type_args: Vec::new(),
+                method_type_args: Vec::new(),
+                method_const_args: Vec::new(),
             },
-            type_args: vec![],
             params: vec![],
         };
         assert_eq!(render_expr(&e), "MyVec3f_get()");

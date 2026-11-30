@@ -753,15 +753,23 @@ fn instantiate_template_into<'a>(
 
     // Method dependencies (wgslrs-17.6): instantiate the shipped method
     // templates referenced by this template's body and rewrite the
-    // shipped call sites to the method instances.
-    let mut method_rewrites: Vec<(String, String, String)> = Vec::new();
+    // shipped call sites to the method instances. Each rewrite records
+    // the call's mapped method args (the substituted ir::Types the
+    // shipped call carries after substitution) so a body calling the
+    // same method with two different mappings targets two different
+    // instances.
+    let mut method_rewrites: Vec<(String, String, Vec<ir::Type>, String)> = Vec::new();
     for mdep in template.method_dependencies {
+        let spec_args: Vec<ir::Type> = mdep
+            .type_param_mapping
+            .iter()
+            .map(|&i| type_args[i].clone())
+            .collect();
         let (instance_name, chunk) = instantiate_method_dep(
             source,
             mdep,
             type_args,
             mangled_type_args,
-            const_args,
             seen,
             emitted_names,
         )?;
@@ -778,6 +786,7 @@ fn instantiate_template_into<'a>(
         method_rewrites.push((
             mdep.self_name.to_string(),
             mdep.method.to_string(),
+            spec_args,
             instance_name,
         ));
     }
@@ -1066,13 +1075,20 @@ pub(crate) fn build_instance_items(
 /// dependencies are instantiated one level deep; deeper chains trip the
 /// #237 unresolved-reference check loudly instead of leaking an
 /// un-mangled identifier.
+///
+/// Const arguments are absent from the dep key, the instance name, and
+/// the substitution map, consistently: the macro crate fences
+/// const-carrying dep calls and const-generic dep targets at record
+/// time (parse time), so a method template's fn dependencies are
+/// const-free by construction. Substituting the ENCLOSING template's
+/// const args into a dep body would silently bake the caller's const
+/// values into an instance keyed without them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn instantiate_method_dep<'a>(
     source: &'a Source,
     dep: &'a MethodDependency,
     enclosing_type_args: &[ir::Type],
     enclosing_mangled_args: &[String],
-    enclosing_const_args: &[ir::ConstValue],
     seen: &mut HashSet<(u64, String, Vec<String>, Vec<String>)>,
     emitted_names: &mut EmittedNames,
 ) -> Result<(String, Vec<ir::Item>), SourceError<'a>> {
@@ -1147,7 +1163,11 @@ pub(crate) fn instantiate_method_dep<'a>(
                 let dep_items = build_instance_items(
                     dep_template,
                     &dep_args,
-                    enclosing_const_args,
+                    // Deps cannot carry const args (fenced at record
+                    // time); the dep's own const params must likewise be
+                    // resolvable without binding, which the record-time
+                    // fence on const-generic dep targets guarantees.
+                    &[],
                     &dep_mangled,
                     &[],
                 );
@@ -1229,6 +1249,16 @@ pub(crate) fn instantiate_method_dep<'a>(
         let Some(name) = name else { continue };
         match emitted_names.get(name) {
             Some(entries) => {
+                // `template_name == dep.self_name` identifies the
+                // macro-time record, which the method's monomorphizer
+                // keys by the mangled (self, method) shape. This matches
+                // on a plain self name because `ShipMethodRewrite`
+                // fences struct-turbofish chains
+                // (`Wrapper::<T>::method(..)`) and everything else with
+                // const args — mappable method deps always carry a
+                // single-segment self type. If that gate ever widens,
+                // the label recorded at macro time (`dep.self_name`)
+                // must widen with it.
                 let legit = entries.len() == 1
                     && matches!(
                         &entries[0],

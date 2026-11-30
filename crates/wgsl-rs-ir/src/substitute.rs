@@ -513,10 +513,25 @@ fn sub_expr(e: &mut Expr, s: &HashMap<String, Type>) {
 
 /// Convert a concrete IR type to an identifier string suitable for use
 /// where a struct / function name is expected (i.e. as the `ty` field of
-/// a `FnPath::TypeMethod`, or the `name` of an `Expr::Struct`). For
-/// scalar types this is the WGSL name (`f32`); for user structs the
-/// struct name; for compound types it's a mangled identifier like
-/// `array_f32_4`.
+/// a `FnPath::TypeMethod`, the `name` of an `Expr::Struct`, or a
+/// method-instance name component, wgslrs-17.6). For scalar types this
+/// is the WGSL name (`f32`); for user structs the struct name.
+///
+/// Compound types compose exactly like the macro crate's `mangle_type`
+/// (the canonical mangler): the array length is kept
+/// (`array_f32_4`), each texture kind is spelled as `tex_<kind>`
+/// (storage textures as
+/// `tex_storage_2d_rgba8unorm_write`), and pointer types include
+/// their address space (`ptr_function_f32`). That parity is
+/// load-bearing: runtime template instantiation composes instance
+/// names from this helper while the macro-time monomorphizer composes
+/// them from `mangle_type`, and the two names must be byte-identical
+/// for the provenance dedup (wgsl-rs#5) to see them as the same
+/// instantiation. The scalar / vector / matrix / struct cases were the
+/// original match; the compound cases are pinned by the
+/// `type_to_ident_matches_mangle_type` test here and the
+/// `mangle_type_matches_ir_type_to_ident` test in the macro crate —
+/// keep the two in lockstep.
 pub fn type_to_ident(t: &Type) -> String {
     match t {
         Type::Scalar(s) => match s {
@@ -540,19 +555,55 @@ pub fn type_to_ident(t: &Type) -> String {
             Some(s) => format!("mat{}x{}{}", columns, rows, scalar_short(*s)),
             None => format!("mat{}x{}f", columns, rows),
         },
-        Type::Array { elem, .. } => format!("array_{}", type_to_ident(elem)),
-        Type::RuntimeArray { elem } => format!("array_{}", type_to_ident(elem)),
-        Type::Atomic { elem } => format!("atomic_{}", type_to_ident(elem)),
+        Type::Array { elem, len } => {
+            mangle(&["array", &type_to_ident(elem), &array_len_ident(len)])
+        }
+        Type::RuntimeArray { elem } => mangle(&["array", &type_to_ident(elem)]),
+        Type::Atomic { elem } => mangle(&["atomic", &type_to_ident(elem)]),
         Type::Struct { name, .. } => name.clone(),
-        Type::Ptr { elem, .. } => format!("ptr_{}", type_to_ident(elem)),
+        Type::Ptr {
+            address_space,
+            elem,
+        } => mangle(&[
+            "ptr",
+            crate::render::address_space_name(*address_space),
+            &type_to_ident(elem),
+        ]),
         Type::Sampler => "sampler".to_string(),
         Type::SamplerComparison => "sampler_comparison".to_string(),
-        Type::Texture { .. } => "texture".to_string(),
-        Type::TextureDepth { .. } => "texture_depth".to_string(),
-        Type::TextureStorage { format, .. } => format!("texture_storage_{}", format.wgsl_name()),
+        Type::Texture { kind, .. } => {
+            crate::render::texture_kind_name(*kind).replace("texture_", "tex_")
+        }
+        Type::TextureDepth { kind, .. } => {
+            crate::render::texture_depth_kind_name(*kind).replace("texture_", "tex_")
+        }
+        Type::TextureStorage {
+            kind,
+            format,
+            access,
+        } => mangle(&[
+            &kind.wgsl_name().replace("texture_", "tex_"),
+            format.wgsl_name(),
+            access.wgsl_name(),
+        ]),
         Type::TypeParam { name } => name.clone(),
         Type::Phantom { elem } => format!("phantom_{}", type_to_ident(elem)),
         Type::AssocType { ty, member } => format!("{}_{}", type_to_ident(ty), member),
+    }
+}
+
+/// Render an IR array-length expression as a name-mangling component,
+/// in parity with the macro crate's `len_to_string`: literal digits in
+/// the concrete case, named consts by their ident, and an opaque `n`
+/// marker for anything else — the same marker both sides emit for
+/// lengths that cannot be spelled.
+fn array_len_ident(len: &Expr) -> String {
+    match len {
+        Expr::Lit(Lit::Int { digits, .. }) => digits.clone(),
+        Expr::Lit(Lit::Float { text }) => text.clone(),
+        Expr::Lit(Lit::Bool(b)) => b.to_string(),
+        Expr::Ident(name) => name.clone(),
+        _ => "n".to_string(),
     }
 }
 
@@ -1169,12 +1220,19 @@ fn ref_const(c: &ItemConst, t: &HashSet<String>) -> Option<UnresolvedTemplateRef
 /// Rewrites method-turbofish calls in `items` to their instantiated
 /// fn names (wgslrs-17.6).
 ///
-/// A `Type::method::<Args>(...)` call whose `(ty, method)` pair matches
-/// one of `rewrites` becomes `FnPath::Ident(instance_fn_name)` with the
-/// method args cleared — the same end state monomorphization's rewrite
-/// produces at macro time. Calls with different `(ty, method)` pairs are
+/// A `Type::method::<Args>(...)` call whose `(ty, method, args)` spec
+/// matches one of `rewrites` becomes
+/// `FnPath::Ident(instance_fn_name)` with the method args cleared —
+/// the same end state monomorphization's rewrite produces at macro
+/// time. The call's substituted method arguments are part of the
+/// match: a template body calling the same method with two different
+/// mappings (e.g. `Counter::add::<T>(..)` and `Counter::add::<U>(..)`
+/// in `go<T, U>`) instantiates two chunks, and matching on
+/// `(ty, method)` alone would rewrite both call sites to the first
+/// instance, orphaning the second chunk and retargeting the call at
+/// the wrong specialization. Specs and calls whose shapes differ are
 /// untouched.
-pub fn rewrite_method_calls(items: &mut [Item], rewrites: &[(String, String, String)]) {
+pub fn rewrite_method_calls(items: &mut [Item], rewrites: &[(String, String, Vec<Type>, String)]) {
     if rewrites.is_empty() {
         return;
     }
@@ -1183,7 +1241,7 @@ pub fn rewrite_method_calls(items: &mut [Item], rewrites: &[(String, String, Str
     }
 }
 
-fn rewrite_method_calls_in_item(item: &mut Item, rewrites: &[(String, String, String)]) {
+fn rewrite_method_calls_in_item(item: &mut Item, rewrites: &[(String, String, Vec<Type>, String)]) {
     match item {
         Item::Fn(f) => rewrite_method_calls_in_fn(f, rewrites),
         Item::Impl(i) => {
@@ -1208,7 +1266,7 @@ fn rewrite_method_calls_in_item(item: &mut Item, rewrites: &[(String, String, St
     }
 }
 
-fn rewrite_method_calls_in_fn(f: &mut ItemFn, rewrites: &[(String, String, String)]) {
+fn rewrite_method_calls_in_fn(f: &mut ItemFn, rewrites: &[(String, String, Vec<Type>, String)]) {
     for arg in &mut f.inputs {
         rewrite_method_calls_in_type(&mut arg.ty, rewrites);
     }
@@ -1218,7 +1276,7 @@ fn rewrite_method_calls_in_fn(f: &mut ItemFn, rewrites: &[(String, String, Strin
     rewrite_method_calls_in_block(&mut f.block, rewrites);
 }
 
-fn rewrite_method_calls_in_type(ty: &mut Type, rewrites: &[(String, String, String)]) {
+fn rewrite_method_calls_in_type(ty: &mut Type, rewrites: &[(String, String, Vec<Type>, String)]) {
     match ty {
         Type::Struct { type_args, .. } => {
             for arg in type_args.iter_mut() {
@@ -1239,7 +1297,7 @@ fn rewrite_method_calls_in_type(ty: &mut Type, rewrites: &[(String, String, Stri
     }
 }
 
-fn rewrite_method_calls_in_expr(e: &mut Expr, rewrites: &[(String, String, String)]) {
+fn rewrite_method_calls_in_expr(e: &mut Expr, rewrites: &[(String, String, Vec<Type>, String)]) {
     match e {
         Expr::FnCall { path, params: _ } => {
             // The rewrite targets a matched (ty, method) call: the path is
@@ -1257,8 +1315,17 @@ fn rewrite_method_calls_in_expr(e: &mut Expr, rewrites: &[(String, String, Strin
                 } => {
                     let instance_name = rewrites
                         .iter()
-                        .find(|(spec_ty, spec_method, _)| spec_ty == ty && spec_method == method)
-                        .map(|(_, _, instance_name)| instance_name.clone());
+                        .find(|(spec_ty, spec_method, spec_args, _)| {
+                            // The substituted method args are part of the
+                            // match: one shipped body may call the same
+                            // method with two different mappings, and
+                            // matching on (ty, method) alone would rewrite
+                            // both call sites to the first instance.
+                            spec_ty == ty
+                                && spec_method == method
+                                && spec_args == &*method_type_args
+                        })
+                        .map(|(_, _, _, instance_name)| instance_name.clone());
                     if instance_name.is_some() {
                         method_type_args.clear();
                         method_const_args.clear();
@@ -1322,13 +1389,16 @@ fn rewrite_method_calls_in_expr(e: &mut Expr, rewrites: &[(String, String, Strin
     }
 }
 
-fn rewrite_method_calls_in_block(block: &mut Block, rewrites: &[(String, String, String)]) {
+fn rewrite_method_calls_in_block(
+    block: &mut Block,
+    rewrites: &[(String, String, Vec<Type>, String)],
+) {
     for stmt in &mut block.stmts {
         rewrite_method_calls_in_stmt(stmt, rewrites);
     }
 }
 
-fn rewrite_method_calls_in_stmt(stmt: &mut Stmt, rewrites: &[(String, String, String)]) {
+fn rewrite_method_calls_in_stmt(stmt: &mut Stmt, rewrites: &[(String, String, Vec<Type>, String)]) {
     match stmt {
         Stmt::Local(l) => {
             if let Some(ty) = &mut l.ty {
@@ -1374,7 +1444,7 @@ fn rewrite_method_calls_in_stmt(stmt: &mut Stmt, rewrites: &[(String, String, St
     }
 }
 
-fn rewrite_method_calls_in_if(i: &mut StmtIf, rewrites: &[(String, String, String)]) {
+fn rewrite_method_calls_in_if(i: &mut StmtIf, rewrites: &[(String, String, Vec<Type>, String)]) {
     rewrite_method_calls_in_expr(&mut i.condition, rewrites);
     rewrite_method_calls_in_block(&mut i.then_block, rewrites);
     match &mut i.else_branch {
@@ -1573,4 +1643,147 @@ fn ref_if(i: &StmtIf, t: &HashSet<String>) -> Option<UnresolvedTemplateRef> {
                 ElseBranch::If(inner) => ref_if(inner, t),
             })
         })
+}
+
+#[cfg(test)]
+mod type_to_ident_parity_tests {
+    use super::*;
+
+    fn ident(t: &Type) -> String {
+        type_to_ident(t)
+    }
+
+    /// Pins `type_to_ident`'s compound-type composition to the EXACT
+    /// strings the macro crate's `mangle_type` emits; the
+    /// `mangle_type_matches_ir_type_to_ident` test mirrors this list in
+    /// `crates/wgsl-rs-macros`. Runtime instance names and macro-time
+    /// instance names must be byte-identical so the provenance dedup
+    /// (wgsl-rs#5) recognizes the same instantiation across the two
+    /// sides — keep the two test lists in lockstep.
+    #[test]
+    fn type_to_ident_matches_mangle_type() {
+        // Scalar spellings stay the WGSL names.
+        assert_eq!(ident(&Type::Scalar(ScalarType::F32)), "f32");
+        assert_eq!(
+            ident(&Type::Vector {
+                elements: 3,
+                scalar_ty: Some(ScalarType::U32)
+            }),
+            "vec3u"
+        );
+
+        // Fixed-size arrays KEEP their length in the name: `[u32; 2]`
+        // and `[u32; 4]` are distinct instantiations.
+        assert_eq!(
+            ident(&Type::Array {
+                elem: Box::new(Type::Scalar(ScalarType::F32)),
+                len: Expr::Lit(Lit::Int {
+                    digits: "4".into(),
+                    suffix: String::new()
+                }),
+            }),
+            "array_f32_4",
+        );
+        assert_eq!(
+            ident(&Type::Array {
+                elem: Box::new(Type::Scalar(ScalarType::U32)),
+                len: Expr::Ident("N".to_string()),
+            }),
+            "array_u32_N",
+        );
+        assert_ne!(
+            ident(&Type::Array {
+                elem: Box::new(Type::Scalar(ScalarType::U32)),
+                len: Expr::Lit(Lit::Int {
+                    digits: "2".into(),
+                    suffix: String::new()
+                }),
+            }),
+            ident(&Type::Array {
+                elem: Box::new(Type::Scalar(ScalarType::U32)),
+                len: Expr::Lit(Lit::Int {
+                    digits: "4".into(),
+                    suffix: String::new()
+                }),
+            }),
+            "distinct array lengths must not collapse to one name",
+        );
+
+        // Runtime arrays and atomics match the macro-side composition.
+        assert_eq!(
+            ident(&Type::RuntimeArray {
+                elem: Box::new(Type::Scalar(ScalarType::F32))
+            }),
+            "array_f32",
+        );
+        assert_eq!(
+            ident(&Type::Atomic {
+                elem: Box::new(Type::Scalar(ScalarType::I32))
+            }),
+            "atomic_i32",
+        );
+
+        // Pointers include their address space.
+        assert_eq!(
+            ident(&Type::Ptr {
+                address_space: AddressSpace::Function,
+                elem: Box::new(Type::Scalar(ScalarType::F32)),
+            }),
+            "ptr_function_f32",
+        );
+        assert_eq!(
+            ident(&Type::Ptr {
+                address_space: AddressSpace::Private,
+                elem: Box::new(Type::Scalar(ScalarType::F32)),
+            }),
+            "ptr_private_f32",
+        );
+
+        // Texture kinds are spelled `tex_<kind>`, not collapsed.
+        assert_eq!(
+            ident(&Type::Texture {
+                kind: TextureKind::Texture2D,
+                sampled_type: ScalarType::F32,
+            }),
+            "tex_2d",
+        );
+        assert_eq!(
+            ident(&Type::Texture {
+                kind: TextureKind::TextureCubeArray,
+                sampled_type: ScalarType::I32,
+            }),
+            "tex_cube_array",
+        );
+        assert_eq!(
+            ident(&Type::TextureDepth {
+                kind: TextureDepthKind::Depth2D
+            }),
+            "tex_depth_2d",
+        );
+        assert_eq!(
+            ident(&Type::TextureDepth {
+                kind: TextureDepthKind::DepthMultisampled2D,
+            }),
+            "tex_depth_multisampled_2d",
+        );
+
+        // Storage textures include kind, texel format, and access mode
+        // (the kind component's underscores escape, as everywhere else).
+        assert_eq!(
+            ident(&Type::TextureStorage {
+                kind: TextureStorageKind::Storage2D,
+                format: TexelFormat::Rgba8unorm,
+                access: StorageTextureAccess::Write,
+            }),
+            "_2tex_storage_2d_rgba8unorm_write",
+        );
+        assert_eq!(
+            ident(&Type::TextureStorage {
+                kind: TextureStorageKind::Storage3D,
+                format: TexelFormat::R32uint,
+                access: StorageTextureAccess::ReadWrite,
+            }),
+            "_2tex_storage_3d_r32uint__1read_write",
+        );
+    }
 }

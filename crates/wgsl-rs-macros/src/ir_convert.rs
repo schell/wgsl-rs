@@ -893,9 +893,13 @@ pub fn expr_from_parse(e: &parse::Expr) -> Result<ir::Expr> {
             // Note: parse `const_args` ride only on rewritten calls at
             // macro time (`mangle_name` folds them into the instance
             // ident); the IR keeps no separate slot for them, matching
-            // the pre-refactor behavior. `fn_path` preserves the method
-            // segment's own args, and the call's type-segment args attach
-            // to the path here.
+            // the pre-refactor behavior. Dep-recorded calls carrying
+            // const args are rejected at parse time (the
+            // `ScanDepsVisitor` fence in the macro crate), so dropping
+            // them here cannot silently discard a runtime dependency's
+            // consts. `fn_path` preserves the method segment's own
+            // args, and the call's type-segment args attach to the path
+            // here.
             let path = fn_path(path)?.with_type_args(converted_call_type_args(type_args)?);
             ir::Expr::FnCall {
                 path,

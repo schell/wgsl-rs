@@ -777,7 +777,8 @@ fn scalar_short(s: ScalarType) -> &'static str {
     }
 }
 
-fn address_space_name(a: AddressSpace) -> &'static str {
+/// The WGSL address-space keyword for a pointer type's address space.
+pub(crate) fn address_space_name(a: AddressSpace) -> &'static str {
     match a {
         AddressSpace::Function => "function",
         AddressSpace::Private => "private",
@@ -785,7 +786,8 @@ fn address_space_name(a: AddressSpace) -> &'static str {
     }
 }
 
-fn texture_kind_name(k: TextureKind) -> &'static str {
+/// The WGSL name of a sampled texture kind (`texture_2d`, ...).
+pub(crate) fn texture_kind_name(k: TextureKind) -> &'static str {
     match k {
         TextureKind::Texture1D => "texture_1d",
         TextureKind::Texture2D => "texture_2d",
@@ -797,7 +799,8 @@ fn texture_kind_name(k: TextureKind) -> &'static str {
     }
 }
 
-fn texture_depth_kind_name(k: TextureDepthKind) -> &'static str {
+/// The WGSL name of a depth texture kind (`texture_depth_2d`, ...).
+pub(crate) fn texture_depth_kind_name(k: TextureDepthKind) -> &'static str {
     match k {
         TextureDepthKind::Depth2D => "texture_depth_2d",
         TextureDepthKind::Depth2DArray => "texture_depth_2d_array",
@@ -902,8 +905,7 @@ fn write_expr(w: &mut Writer, e: &Expr) {
                 }
                 _ => None,
             };
-            if lowered_as_binop.is_some() {
-                let op = lowered_as_binop.expect("checked Some above");
+            if let Some(op) = lowered_as_binop {
                 // Spaced to match the Binary arm's rendering.
                 w.write("(");
                 write_expr(w, &params[0]);

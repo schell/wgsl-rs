@@ -747,6 +747,16 @@ impl MonoCtx {
         // `mangle([self_base, method])` so the runtime instantiator can
         // resolve them from method dependencies (wgslrs-17.6). Their
         // `fn_name` is the shipped key, never rendered as a WGSL fn.
+        //
+        // A shipped method template carrying const parameters is
+        // macro-time-only payload: the dep-recording fences reject const
+        // arguments on dep calls and const-generic dep targets (see the
+        // `ScanDepsVisitor` fences), so a const-param'd template can
+        // never be the runtime target of a `MethodDependency` — it is
+        // instantiated solely through its module's macro-time
+        // monomorphization. Shipping keeps the const params so the
+        // macro-time path stays byte-identical with every other
+        // template.
         let method_templates: Vec<((String, String), ItemFn)> =
             self.method_templates.clone().into_iter().collect();
         for ((self_key, method), method_template) in method_templates {
@@ -3385,6 +3395,7 @@ impl ParseVisitorMut for ScanDepsVisitor<'_> {
         if let Expr::FnCall {
             path,
             type_args,
+            const_args,
             params,
             ..
         } = expr
@@ -3402,6 +3413,40 @@ impl ParseVisitorMut for ScanDepsVisitor<'_> {
                     FnPath::Ident(id) => id.span(),
                     FnPath::TypeMethod { ty, .. } => ty.span(),
                 };
+
+                // Dep calls must be const-free on both sides: the call's
+                // const args are not carried to IR (nor mapped at
+                // runtime — they would be silently discarded, baking
+                // different consts into the provider's macro-time
+                // instance than the runtime one), and a const-generic
+                // callee has no runtime const-param mapping to
+                // substitute from. Either shape would assemble
+                // silently-wrong WGSL, so both are fenced loudly here,
+                // at record time.
+                if !const_args.is_empty() {
+                    return Err(crate::parse::Error::unsupported(
+                        span,
+                        format!(
+                            "template dependency '{fn_name}' must not carry const arguments; \
+                             const-generic template dependencies are not supported yet and the \
+                             call's const arguments would be silently discarded"
+                        ),
+                    ));
+                }
+                let callee = self
+                    .templates
+                    .get(&fn_name)
+                    .expect("checked contains_key above");
+                if !callee.const_params.is_empty() {
+                    return Err(crate::parse::Error::unsupported(
+                        span,
+                        format!(
+                            "const-generic template dependency '{fn_name}' is not supported; \
+                             dependencies of runtime-instantiated templates may not have const \
+                             parameters"
+                        ),
+                    ));
+                }
 
                 // Build the type param mapping: each callee type_arg must
                 // be a `Type::TypeParam` whose name appears in
@@ -5584,6 +5629,153 @@ mod test {
             err.contains("concrete dependency type arguments are not supported yet"),
             "Expected dependency mapping error, got: {err}"
         );
+    }
+
+    #[test]
+    fn template_dependency_const_args_rejected() {
+        // A dep call carrying const arguments would have them silently
+        // discarded at IR conversion (the IR keeps no call-level const
+        // slot), baking different consts into the provider's macro-time
+        // instance than the runtime one: loud, at record time.
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub fn inner<U, const N: u32>(x: U) -> U {
+                    x
+                }
+
+                pub fn outer<T>(x: T) -> T {
+                    let y = inner::<T, 5u32>(x);
+                    let _keep = y;
+                    x
+                }
+
+                pub fn caller() -> u32 {
+                    outer::<u32>(1u32)
+                }
+            }
+        };
+        let err = mono_err(input);
+        assert!(
+            err.contains("must not carry const arguments"),
+            "Expected const args on dependency call error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn template_dependency_const_generic_target_rejected() {
+        // The callee carries a const parameter that a runtime
+        // instantiation has no mapping to bind: record time is where
+        // this fails loudly, before a no-const instance could leak a
+        // param ident into WGSL.
+        let input: syn::ItemMod = syn::parse_quote! {
+            mod test_mod {
+                pub fn inner<U, const N: u32>(x: U) -> U {
+                    x
+                }
+
+                pub fn outer<T>(x: T) -> T {
+                    inner::<T>(x)
+                }
+
+                pub fn caller() -> u32 {
+                    outer::<u32>(1u32)
+                }
+            }
+        };
+        let err = mono_err(input);
+        assert!(
+            err.contains("const-generic template dependency 'inner' is not supported"),
+            "Expected const-generic dependency target error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn mangle_type_matches_ir_type_to_ident() {
+        // Byte-identical instance-name composition across the macro
+        // boundary: `mangle_type` names macro-time instances, the IR
+        // crate's `type_to_ident` composes runtime instance names. The
+        // mirror list lives in `crates/wgsl-rs-ir/src/substitute.rs`
+        // (`type_to_ident_matches_mangle_type`) — add both or neither.
+        use wgsl_rs_ir as ir;
+
+        let arr: syn::Type = syn::parse_quote!([f32; 4]);
+        let arr_named_len: syn::Type = syn::parse_quote!([u32; N]);
+        let ptr_ty: syn::Type = syn::parse_quote!(ptr<function, f32>);
+        // Texture spellings as users write them in Rust source (the
+        // Rust-name forms; the WGSL spellings parse as plain user types).
+        let tex_ty: syn::Type = syn::parse_quote!(Texture2D<f32>);
+        let tex_cube_array: syn::Type = syn::parse_quote!(TextureCubeArray<f32>);
+        let depth_ty: syn::Type = syn::parse_quote!(TextureDepth2D);
+        let storage_ty: syn::Type = syn::parse_quote!(TextureStorage2D<Rgba8unorm, ReadWrite>);
+
+        let cases: &[(&syn::Type, ir::Type, &str)] = &[
+            (
+                &arr,
+                ir::Type::Array {
+                    elem: Box::new(ir::Type::Scalar(ir::ScalarType::F32)),
+                    len: ir::Expr::Lit(ir::Lit::Int {
+                        digits: "4".into(),
+                        suffix: String::new(),
+                    }),
+                },
+                "array_f32_4",
+            ),
+            (
+                &arr_named_len,
+                ir::Type::Array {
+                    elem: Box::new(ir::Type::Scalar(ir::ScalarType::U32)),
+                    len: ir::Expr::Ident("N".to_string()),
+                },
+                "array_u32_N",
+            ),
+            (
+                &ptr_ty,
+                ir::Type::Ptr {
+                    address_space: ir::AddressSpace::Function,
+                    elem: Box::new(ir::Type::Scalar(ir::ScalarType::F32)),
+                },
+                "ptr_function_f32",
+            ),
+            (
+                &tex_ty,
+                ir::Type::Texture {
+                    kind: ir::TextureKind::Texture2D,
+                    sampled_type: ir::ScalarType::F32,
+                },
+                "tex_2d",
+            ),
+            (
+                &tex_cube_array,
+                ir::Type::Texture {
+                    kind: ir::TextureKind::TextureCubeArray,
+                    sampled_type: ir::ScalarType::F32,
+                },
+                "tex_cube_array",
+            ),
+            (
+                &depth_ty,
+                ir::Type::TextureDepth {
+                    kind: ir::TextureDepthKind::Depth2D,
+                },
+                "tex_depth_2d",
+            ),
+            (
+                &storage_ty,
+                ir::Type::TextureStorage {
+                    kind: ir::TextureStorageKind::Storage2D,
+                    format: ir::TexelFormat::Rgba8unorm,
+                    access: ir::StorageTextureAccess::ReadWrite,
+                },
+                "_2tex_storage_2d_rgba8unorm__1read_write",
+            ),
+        ];
+        for (rust_ty, ir_ty, expected) in cases {
+            let parse_ty = crate::parse::Type::try_from(*rust_ty).unwrap();
+            let mangled = super::mangle_type(&parse_ty).unwrap();
+            let ir_mangled = ir::type_to_ident(ir_ty);
+            assert_eq!(mangled, *expected, "macro-side mangling for {expected}");
+            assert_eq!(ir_mangled, *expected, "ir-side composition for {expected}");
+        }
     }
 
     #[test]

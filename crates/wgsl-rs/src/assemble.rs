@@ -268,16 +268,23 @@ fn collect_ir_instantiation<'a>(
     // Method dependencies (wgslrs-17.6): instantiate the shipped method
     // templates referenced by this template's body and rewrite the
     // shipped call sites to the method instances, mirroring the text
-    // path.
+    // path. Each rewrite records the call's mapped method args (the
+    // substituted ir::Types the shipped call carries after
+    // substitution) so a body calling the same method with two
+    // different mappings targets two different instances.
     let mut items = items;
-    let mut method_rewrites: Vec<(String, String, String)> = Vec::new();
+    let mut method_rewrites: Vec<(String, String, Vec<ir::Type>, String)> = Vec::new();
     for mdep in template.method_dependencies {
+        let spec_args: Vec<ir::Type> = mdep
+            .type_param_mapping
+            .iter()
+            .map(|&i| type_args[i].clone())
+            .collect();
         let (instance_name, chunk) = crate::instantiate_method_dep(
             source,
             mdep,
             type_args,
             mangled_type_args,
-            const_args,
             seen,
             emitted_names,
         )?;
@@ -287,6 +294,7 @@ fn collect_ir_instantiation<'a>(
         method_rewrites.push((
             mdep.self_name.to_string(),
             mdep.method.to_string(),
+            spec_args,
             instance_name,
         ));
     }

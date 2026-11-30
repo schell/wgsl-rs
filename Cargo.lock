@@ -4055,6 +4055,7 @@ dependencies = [
  "snafu",
  "trybuild",
  "wgsl-rs-ir",
+ "wgsl-rs-linkage-wgpu",
  "wgsl-rs-macros",
 ]
 

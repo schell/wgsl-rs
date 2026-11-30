@@ -46,9 +46,10 @@ wgsl-rs-ir = { version = "0.1.0-beta.6", path = "../wgsl-rs-ir" }
 wgsl-rs-macros = { version = "0.1.0-beta.6", path = "../wgsl-rs-macros", default-features = false }
 
 [dev-dependencies]
-futures = { workspace = true }
-serde_json = { workspace = true }
+futures.workspace = true
+serde_json.workspace = true
 trybuild = "1"
+wgsl-rs-linkage-wgpu = { version = "0.1.0-beta.6", path = "../wgsl-rs-linkage-wgpu" }
 
 [package.metadata.docs.rs]
 # Docs.rs builds with default features only, which hides the serde impls

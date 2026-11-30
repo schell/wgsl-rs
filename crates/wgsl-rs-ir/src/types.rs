@@ -459,6 +459,23 @@ impl core::fmt::Display for Type {
     }
 }
 
+// ===== Generics =====
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConstArg {
+    Value(ConstValue),
+    Param(String),
+}
+
+/// A possibly generic argument.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GenericArg {
+    /// Includes `Type::TypeParam` refs
+    Type(Type),
+    /// Constant generic argument
+    Const(ConstArg),
+}
+
 // ===== Literals / operators =====
 
 /// A literal value.

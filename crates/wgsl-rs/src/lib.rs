@@ -302,13 +302,29 @@ pub struct MethodDependency {
     /// The method ident; also the shipped fn item's name inside the
     /// method template's items (renamed to the instance name at runtime).
     pub method: &'static str,
-    /// For each call argument (in call order), the index of the
-    /// enclosing template's parameter it binds. This both substitutes
-    /// the shipped method template's params positionally and provides
-    /// the argument components of the instance name
-    /// (`mangle([self_name, method, mapped args…])`).
-    pub type_param_mapping: &'static [usize],
+    /// For each call argument (in call order), which enclosing-template
+    /// parameter it binds: the method template's own type params are
+    /// bound from the caller's concrete types, and its own const params
+    /// from the caller's consts. This both substitutes the shipped
+    /// method template's params and provides the argument components of
+    /// the instance name (`mangle([self_name, method, mapped args…])`).
+    pub arg_slots: &'static [MethodArgSlot],
 }
+
+/// One method-dependency argument slot: which enclosing-template
+/// parameter the call site's argument references.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MethodArgSlot {
+    /// The argument references the enclosing template's type parameter
+    /// at this index; the method template's own type param binds from
+    /// the caller's concrete type.
+    CallerTypeParam(usize),
+    /// The argument references the enclosing template's const parameter
+    /// at this index (the consts-map key, e.g. `main_c0`); the method
+    /// template's own const param binds from the caller's const value.
+    CallerConstParam(usize),
+}
+
 
 /// A request to instantiate a generic template with concrete types.
 #[derive(Debug)]
@@ -754,22 +770,56 @@ fn instantiate_template_into<'a>(
     // Method dependencies (wgslrs-17.6): instantiate the shipped method
     // templates referenced by this template's body and rewrite the
     // shipped call sites to the method instances. Each rewrite records
-    // the call's mapped method args (the substituted ir::Types the
+    // the call's mapped method args (the substituted ir arguments the
     // shipped call carries after substitution) so a body calling the
     // same method with two different mappings targets two different
     // instances.
     let mut method_rewrites: Vec<ir::Rewrite> = Vec::new();
     for mdep in template.method_dependencies {
-        let spec_args: Vec<ir::GenericArg> = mdep
-            .type_param_mapping
-            .iter()
-            .map(|&i| ir::GenericArg::Type(type_args[i].clone()))
-            .collect();
+        // Per-slot argument values, in call order: a type slot binds
+        // from the caller's concrete types, a const slot from the
+        // caller's consts. Either index out of range is loud here
+        // rather than silently zipping a short tail.
+        let mut spec_args: Vec<ir::GenericArg> = Vec::with_capacity(mdep.arg_slots.len());
+        for slot in mdep.arg_slots {
+            let arg = match slot {
+                MethodArgSlot::CallerTypeParam(k) => {
+                    let Some(t) = type_args.get(*k) else {
+                        return Err(SourceError::UnresolvedTemplateCall {
+                            source_name: source.name.to_string(),
+                            message: format!(
+                                "method dependency '{}::{}' maps an argument to the enclosing \
+                                 template's type parameter {}, but this instantiation was not \
+                                 given that many type arguments",
+                                mdep.self_name, mdep.method, k
+                            ),
+                        });
+                    };
+                    ir::GenericArg::Type(t.clone())
+                }
+                MethodArgSlot::CallerConstParam(k) => {
+                    let Some(c) = const_args.get(*k) else {
+                        return Err(SourceError::UnresolvedTemplateCall {
+                            source_name: source.name.to_string(),
+                            message: format!(
+                                "method dependency '{}::{}' maps an argument to the enclosing \
+                                 template's const parameter {}, but this instantiation was not \
+                                 given that many const arguments",
+                                mdep.self_name, mdep.method, k
+                            ),
+                        });
+                    };
+                    ir::GenericArg::Const(ir::ConstArg::Value(*c))
+                }
+            };
+            spec_args.push(arg);
+        }
         let (instance_name, chunk) = instantiate_method_dep(
             source,
             mdep,
             type_args,
-            mangled_type_args,
+            const_args,
+            &spec_args,
             seen,
             emitted_names,
         )?;
@@ -1088,54 +1138,106 @@ pub(crate) fn instantiate_method_dep<'a>(
     source: &'a Source,
     dep: &'a MethodDependency,
     enclosing_type_args: &[ir::Type],
-    enclosing_mangled_args: &[String],
+    enclosing_const_args: &[ir::ConstValue],
+    spec_args: &[ir::GenericArg],
     seen: &mut HashSet<(u64, String, Vec<String>, Vec<String>)>,
     emitted_names: &mut EmittedNames,
 ) -> Result<(String, Vec<ir::Item>), SourceError<'a>> {
-    let mapped_mangled: Vec<String> = dep
-        .type_param_mapping
+    // The method template's own params bind from the spec slots in the
+    // method's declared order: its type params pair with the slots that
+    // reference caller type parameters, its const params with the slots
+    // that reference caller const parameters. Slot counts that disagree
+    // with the callee's declaration are loud rather than silently
+    // zipping a short tail.
+    let type_slot_values: Vec<ir::Type> = spec_args
         .iter()
-        .map(|&i| enclosing_mangled_args[i].clone())
+        .filter_map(|arg| match arg {
+            ir::GenericArg::Type(t) => Some(t.clone()),
+            ir::GenericArg::Const(_) => None,
+        })
         .collect();
-    let mapped_types: Vec<ir::Type> = dep
-        .type_param_mapping
+    let const_slot_values: Vec<ir::ConstValue> = spec_args
         .iter()
-        .map(|&i| enclosing_type_args[i].clone())
+        .filter_map(|arg| match arg {
+            ir::GenericArg::Const(ir::ConstArg::Value(v)) => Some(*v),
+            ir::GenericArg::Const(ir::ConstArg::Param(_)) => None,
+            ir::GenericArg::Type(_) => None,
+        })
         .collect();
 
     // The instance name is a pure function of (self, method, mapped
     // args) — known before any resolution, so a deduped chunk still
-    // returns a usable rewrite spec.
-    let instance_name = {
-        let mut components: Vec<String> = Vec::with_capacity(2 + mapped_mangled.len());
-        components.push(dep.self_name.to_string());
-        components.push(dep.method.to_string());
-        for arg in &mapped_mangled {
-            components.push(arg.clone());
-        }
-        let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
-        ir::mangle(&str_components)
-    };
+    // returns a usable rewrite spec. Bucketed composition, exactly the
+    // macro-side `mangle_method_name` shape (types first, then consts).
+    let mapped_types: Vec<String> = type_slot_values.iter().map(ir::type_to_ident).collect();
+    let mapped_consts: Vec<String> = const_slot_values
+        .iter()
+        .map(ir::const_value_to_ident)
+        .collect();
+    let mut components: Vec<String> =
+        Vec::with_capacity(2 + mapped_types.len() + mapped_consts.len());
+    components.push(dep.self_name.to_string());
+    components.push(dep.method.to_string());
+    for arg in mapped_types.iter().chain(mapped_consts.iter()) {
+        components.push(arg.clone());
+    }
+    let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
+    let instance_name = ir::mangle(&str_components);
 
     let key = (
         source.id,
         dep.template_name.to_string(),
-        mapped_mangled.clone(),
-        Vec::new(),
+        type_slot_values.iter().map(ir::type_to_ident).collect(),
+        const_slot_values
+            .iter()
+            .map(ir::const_value_to_ident)
+            .collect(),
     );
-    if !seen.insert(key) {
+    if !seen.insert(key.clone()) {
         return Ok((instance_name, Vec::new()));
     }
 
+    let mapped_mangled = key.2.clone();
     let (_def_source, method_template) =
         resolve_template(&[source], dep.template_name, &mapped_mangled)?;
+    if method_template.type_params.len() != type_slot_values.len()
+        || method_template.const_params.len() != const_slot_values.len()
+    {
+        return Err(SourceError::UnresolvedTemplateCall {
+            source_name: source.name.to_string(),
+            message: format!(
+                "method dependency '{}::{}' supplies {} type slot(s) and {} const slot(s), but \\
+                 the shipped method template declares {} type + {} const parameter(s)",
+                dep.self_name,
+                dep.method,
+                type_slot_values.len(),
+                const_slot_values.len(),
+                method_template.type_params.len(),
+                method_template.const_params.len()
+            ),
+        });
+    }
 
     let mut items = (method_template.ir_constructor)();
     let mut subst: HashMap<String, ir::Type> = HashMap::new();
-    for (param, arg) in method_template.type_params.iter().zip(mapped_types.iter()) {
+    for (param, arg) in method_template
+        .type_params
+        .iter()
+        .zip(type_slot_values.iter())
+    {
         subst.insert((*param).to_string(), arg.clone());
     }
     ir::substitute_items(&mut items, &subst);
+    let chunk_consts: HashMap<String, ir::ConstValue> = method_template
+        .const_params
+        .iter()
+        .zip(const_slot_values.iter())
+        .map(|(param, arg)| ((*param).to_string(), *arg))
+        .collect();
+    ir::substitute_consts_in_items(&mut items, &chunk_consts);
+
+    let mapped_types = &type_slot_values;
+    let mapped_mangled = &key.2;
 
     // The chunk's own fn dependencies land BEFORE the method instance
     // fn, deps-first like every other chunk.

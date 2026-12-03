@@ -613,8 +613,13 @@ impl MonoCtx {
             // Runtime renaming will produce e.g. `Pair_f32_sum` from
             // `Pair_sum`.
             let original_name = template.ident.to_string();
+            let template_const_names: Vec<String> = template
+                .const_params
+                .iter()
+                .map(|id| id.to_string())
+                .collect();
             let mut impl_method_deps: Vec<MethodTemplateDep> = Vec::new();
-            let mut impl_method_deps_seen: BTreeSet<(String, Vec<usize>)> = BTreeSet::new();
+            let mut impl_method_deps_seen: BTreeSet<(String, Vec<MethodArgSlot>)> = BTreeSet::new();
             if let Some(impl_blocks) = self.impl_templates.get(&original_name).cloned() {
                 for impl_block in impl_blocks {
                     let mut impl_clone = impl_block.clone();
@@ -662,6 +667,7 @@ impl MonoCtx {
                     self.prepare_shipped_template_item(
                         &mut impl_item,
                         &enclosing_params,
+                        &template_const_names,
                         &mut impl_method_deps,
                         &mut impl_method_deps_seen,
                     )?;
@@ -728,11 +734,12 @@ impl MonoCtx {
             // body (instantiating that method eagerly at macro time),
             // record runtime-mappable symbolic ones, and fence the rest.
             let mut method_deps: Vec<MethodTemplateDep> = Vec::new();
-            let mut method_deps_seen: BTreeSet<(String, Vec<usize>)> = BTreeSet::new();
+            let mut method_deps_seen: BTreeSet<(String, Vec<MethodArgSlot>)> = BTreeSet::new();
             let mut fn_item = Item::Fn(Box::new(fn_clone));
             self.prepare_shipped_template_item(
                 &mut fn_item,
                 &type_param_names,
+                &const_param_names,
                 &mut method_deps,
                 &mut method_deps_seen,
             )?;
@@ -791,11 +798,12 @@ impl MonoCtx {
             // Concrete method calls instantiate eagerly; mappable symbolic
             // ones (relative to the method's own params) record deps.
             let mut method_deps: Vec<MethodTemplateDep> = Vec::new();
-            let mut method_deps_seen: BTreeSet<(String, Vec<usize>)> = BTreeSet::new();
+            let mut method_deps_seen: BTreeSet<(String, Vec<MethodArgSlot>)> = BTreeSet::new();
             let mut method_item = Item::Fn(Box::new(fn_clone));
             self.prepare_shipped_template_item(
                 &mut method_item,
                 &type_param_names,
+                &const_param_names,
                 &mut method_deps,
                 &mut method_deps_seen,
             )?;
@@ -832,8 +840,9 @@ impl MonoCtx {
         &mut self,
         item: &mut Item,
         enclosing_params: &[String],
+        enclosing_const_params: &[String],
         method_deps: &mut Vec<MethodTemplateDep>,
-        method_deps_seen: &mut BTreeSet<(String, Vec<usize>)>,
+        method_deps_seen: &mut BTreeSet<(String, Vec<MethodArgSlot>)>,
     ) -> Result<(), crate::parse::Error> {
         // Enqueue concrete method-turbofish calls; routes through the same
         // discovery arm used for ordinary call sites.
@@ -843,6 +852,7 @@ impl MonoCtx {
         let mut ship = ShipMethodRewrite {
             struct_templates: &self.struct_templates,
             enclosing_params,
+            enclosing_const_params,
             method_deps,
             method_deps_seen,
         };
@@ -1301,7 +1311,13 @@ impl MonoCtx {
                         if let ReturnType::Type { ty, .. } = &mut template.return_type {
                             substitute_type(ty, &impl_subst, &impl_consts);
                         }
-                        substitute_block(&mut template.block, &impl_subst, &impl_consts);
+                        let self_rename = Some((original_name.clone(), mangled_name.clone()));
+                        substitute_block_with_self(
+                            &mut template.block,
+                            &impl_subst,
+                            &impl_consts,
+                            self_rename.clone(),
+                        );
                         let key = (mangled_name.clone(), f.ident.to_string());
                         if self.method_templates.insert(key, template).is_some() {
                             return Err(crate::parse::Error::unsupported(
@@ -1356,7 +1372,12 @@ impl MonoCtx {
                                 substitute_type(ty, &impl_subst, &impl_consts);
                             }
                             // Substitute in block
-                            substitute_block(&mut mono_fn.block, &impl_subst, &impl_consts);
+                            substitute_block_with_self(
+                                &mut mono_fn.block,
+                                &impl_subst,
+                                &impl_consts,
+                                Some((original_name.clone(), mangled_name.clone())),
+                            );
 
                             // Discover any new instantiations from monomorphized body.
                             self.visit_fn(&mut mono_fn)?;
@@ -1662,28 +1683,86 @@ pub struct MethodTemplateDep {
     pub self_name: String,
     /// The method ident (e.g. `add`).
     pub method: String,
-    /// Maps the shipped method template's type params (by index) to
-    /// indices of the enclosing template's type params.
-    pub type_param_mapping: Vec<usize>,
+    /// For each call argument (in call order), which enclosing-template
+    /// parameter it binds: a type slot binds the method template's own
+    /// type param from the caller's concrete type, a const slot its own
+    /// const param from the caller's const value. The runtime mirror
+    /// ([`crate::MethodArgSlot`]) derives the chunk substitution and the
+    /// instance name from these.
+    pub arg_slots: Vec<MethodArgSlot>,
+}
+
+/// One method-dependency argument slot, the macro-side record of which
+/// enclosing-template parameter a shipped method-turbofish call argument
+/// references (mirror of the runtime's [`crate::MethodArgSlot`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MethodArgSlot {
+    /// The argument references the enclosing template's type parameter
+    /// at this index.
+    CallerTypeParam(usize),
+    /// The argument references the enclosing template's const parameter
+    /// at this index (its consts-map key, e.g. `main_c0`).
+    CallerConstParam(usize),
 }
 
 /// Rewrite concrete method-turbofish call sites inside shipped template
 /// clones to their mangled instance names ([`mangle_method_name`], the
 /// same computation the definition side uses). Calls whose method-level
-/// arguments all map onto the enclosing template's type parameters are
-/// LEFT in the shipped body and recorded as [`MethodTemplateDep`]s — the
-/// runtime instantiator substitutes them and emits method chunks
-/// (wgslrs-17.6). Every other symbolic shape (struct-turbofish chains,
-/// const-arg method turbofish, unrelated type params) keeps the fence.
+/// arguments all map onto the enclosing template's parameters (a type
+/// parameter or a const parameter per slot) are LEFT in the shipped body
+/// and recorded as [`MethodTemplateDep`]s — the runtime instantiator
+/// substitutes them and emits method chunks (wgslrs-17.6). Every other
+/// symbolic shape (struct-turbofish chains, unmapped parameter
+/// references) keeps the fence.
 struct ShipMethodRewrite<'a> {
     struct_templates: &'a BTreeMap<String, ItemStruct>,
     /// The enclosing template's type parameter names, for the mappable
     /// call record.
     enclosing_params: &'a [String],
+    /// The enclosing template's const parameter names (source names;
+    /// entry-point bodies carry the encoded `{fn}_c{i}` spellings, which
+    /// resolve by their trailing slot index).
+    enclosing_const_params: &'a [String],
     /// Where recorded mappable method dependencies land.
     method_deps: &'a mut Vec<MethodTemplateDep>,
     /// Deduplication key set for recorded dependencies.
-    method_deps_seen: &'a mut BTreeSet<(String, Vec<usize>)>,
+    method_deps_seen: &'a mut BTreeSet<(String, Vec<MethodArgSlot>)>,
+}
+
+impl ShipMethodRewrite<'_> {
+    /// Resolve one method-turbofish argument onto an enclosing-template
+    /// parameter slot, or `None` when the argument is not a bare
+    /// parameter reference: a type param matching `enclosing_params`, or
+    /// a const slot matching `enclosing_const_params` either by source
+    /// name (struct templates keep source names in their bodies) or by
+    /// the encoded trailing-slot-index shape (`{fn}_c{i}`).
+    fn arg_slot(&self, arg: &GenericArg) -> Option<MethodArgSlot> {
+        match arg {
+            GenericArg::Type(Type::TypeParam { ident }) => self
+                .enclosing_params
+                .iter()
+                .position(|p| p == &ident.to_string())
+                .map(MethodArgSlot::CallerTypeParam),
+            GenericArg::Const {
+                arg: ConstArg::Param(name),
+                ..
+            } => self
+                .enclosing_const_params
+                .iter()
+                .position(|p| *p == *name)
+                .map(MethodArgSlot::CallerConstParam)
+                .or_else(|| {
+                    let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit());
+                    if !(name.len() > trimmed.len() && trimmed.ends_with("_c")) {
+                        return None;
+                    }
+                    let index = name.get(trimmed.len()..)?.parse::<usize>().ok()?;
+                    let slot = MethodArgSlot::CallerConstParam(index);
+                    (index < self.enclosing_const_params.len()).then_some(slot)
+                }),
+            _ => None,
+        }
+    }
 }
 
 impl ParseVisitorMut for ShipMethodRewrite<'_> {
@@ -1703,40 +1782,27 @@ impl ParseVisitorMut for ShipMethodRewrite<'_> {
             let method_name = method.to_string();
             // The mappable shape: a call on a concrete self type with an
             // empty struct segment, whose method-level arguments are all
-            // enclosing template type parameters. Record the positional
-            // dependency and leave the symbolic call in the shipped body;
-            // the runtime instantiator substitutes the caller's concrete
-            // types into `spec_args`, stamps the method instance, and
-            // rewrites the call there.
+            // bare references to enclosing template parameters (a type
+            // param or a const param per slot). Record the positional
+            // dependency and leave the symbolic call in the shipped
+            // body; the runtime instantiator binds the caller's
+            // concrete types/consts into `spec_args`, stamps the method
+            // instance, and rewrites the call there.
             if struct_args.is_empty()
                 && !self.struct_templates.contains_key(&ty.to_string())
-                && method_args.iter().all(|arg| match arg {
-                    GenericArg::Type(Type::TypeParam { ident }) => {
-                        self.enclosing_params.contains(&ident.to_string())
-                    }
-                    _ => false,
-                })
+                && let Some(method_slots) = method_args
+                    .iter()
+                    .map(|arg| self.arg_slot(arg))
+                    .collect::<Option<Vec<MethodArgSlot>>>()
             {
                 let template_name = mangle(&[&ty_name, &method_name]);
-                let mut mapping: Vec<usize> = Vec::with_capacity(method_args.len());
-                for arg in method_args.iter() {
-                    let GenericArg::Type(Type::TypeParam { ident }) = arg else {
-                        unreachable!("method arg was checked to be a type param by mappable()");
-                    };
-                    mapping.push(
-                        self.enclosing_params
-                            .iter()
-                            .position(|p| p == &ident.to_string())
-                            .expect("method arg was checked to be an enclosing template param"),
-                    );
-                }
-                let key = (template_name.clone(), mapping.clone());
+                let key = (template_name.clone(), method_slots.clone());
                 if self.method_deps_seen.insert(key) {
                     self.method_deps.push(MethodTemplateDep {
                         template_name,
                         self_name: ty.to_string(),
                         method: method.to_string(),
-                        type_param_mapping: mapping,
+                        arg_slots: method_slots,
                     });
                 }
             } else {
@@ -1748,15 +1814,16 @@ impl ParseVisitorMut for ShipMethodRewrite<'_> {
                         ty.span(),
                         format!(
                             "calling generic method '{}::{}' inside a template body requires \
-                             every method-level generic argument to be one of the enclosing \
-                             template's own type parameters, all of them, on a concrete self type \
-                             with no struct turbofish. Supported shapes are fully concrete calls \
-                             and all-parameters calls. Mixing concrete and parameter arguments is \
-                             not yet expressible: the runtime dependency record only maps \
-                             positional type parameters and has no slots for concrete values or \
-                             const parameters. Concretize the call entirely, map every argument \
-                             onto the enclosing template's parameters, or move the call out of \
-                             the template body",
+                             every method-level generic argument to be a bare reference to one of \
+                             the enclosing template's own parameters (a type parameter or a const \
+                             parameter), mapped slot by slot, on a concrete self type with no \
+                             struct turbofish. Supported shapes are fully concrete calls and \
+                             all-parameters calls; mixing mapped slots with concrete arguments is \
+                             not yet expressible: the runtime dependency record maps each \
+                             positional argument wholesale and has no nested slots for compound \
+                             arguments. Concretize the call entirely, map every argument onto the \
+                             enclosing template's parameters, or move the call out of the \
+                             template body",
                             ty_name, method
                         ),
                     ));
@@ -2294,6 +2361,14 @@ fn sub_const_in_generic_args(args: &mut [GenericArg], consts: &BTreeMap<String, 
 struct SubstituteVisitor<'a> {
     subst: &'a BTreeMap<String, Type>,
     consts: &'a BTreeMap<String, ConstValue>,
+    /// Bare-struct-constructor rename for stamped struct instances:
+    /// the ctor ident (`Id { .. }`) spelling the template's base name
+    /// becomes the mangled self type (`Id_f32 { .. }`), the same rename
+    /// runtime `rename_items` applies to instance chunks. Applied in the
+    /// `Expr::Struct` arm ONLY — a path head followed by retained
+    /// struct-argument lists must not pre-mangle, or const paths like
+    /// `Id::<f32>::NONE` would resolve to template `Id_f32`.
+    self_rename: Option<(String, String)>,
 }
 
 impl ParseVisitorMut for SubstituteVisitor<'_> {
@@ -2414,6 +2489,13 @@ impl ParseVisitorMut for SubstituteVisitor<'_> {
             } => {
                 if let Some(concrete) = self.subst.get(&ident.to_string()) {
                     *ident = type_to_ident(concrete, ident.span());
+                } else if let Some((base, mangled)) = &self.self_rename
+                    && *ident == base.as_str()
+                {
+                    // A bare struct ctor inside a stamped struct instance:
+                    // spell the mangled self type, the same rename
+                    // `rename_items` applies to runtime instance chunks.
+                    *ident = Ident::new(mangled, ident.span());
                 }
                 sub_const_in_generic_args(generic_args, self.consts);
             }
@@ -2588,7 +2670,11 @@ fn substitute_type(
     subst: &BTreeMap<String, Type>,
     consts: &BTreeMap<String, ConstValue>,
 ) {
-    let mut v = SubstituteVisitor { subst, consts };
+    let mut v = SubstituteVisitor {
+        subst,
+        consts,
+        self_rename: None,
+    };
     let _ = v.visit_type(ty);
 }
 
@@ -2597,7 +2683,28 @@ fn substitute_block(
     subst: &BTreeMap<String, Type>,
     consts: &BTreeMap<String, ConstValue>,
 ) {
-    let mut v = SubstituteVisitor { subst, consts };
+    let mut v = SubstituteVisitor {
+        subst,
+        consts,
+        self_rename: None,
+    };
+    let _ = v.visit_block(block);
+}
+
+/// Substitute type/const parameters in a block, additionally renaming
+/// bare struct ctors whose ident spells a registered template base
+/// name to the mangled self type. Used by struct instance stamping.
+fn substitute_block_with_self(
+    block: &mut Block,
+    subst: &BTreeMap<String, Type>,
+    consts: &BTreeMap<String, ConstValue>,
+    self_rename: Option<(String, String)>,
+) {
+    let mut v = SubstituteVisitor {
+        subst,
+        consts,
+        self_rename,
+    };
     let _ = v.visit_block(block);
 }
 
@@ -2606,7 +2713,11 @@ fn substitute_expr(
     subst: &BTreeMap<String, Type>,
     consts: &BTreeMap<String, ConstValue>,
 ) {
-    let mut v = SubstituteVisitor { subst, consts };
+    let mut v = SubstituteVisitor {
+        subst,
+        consts,
+        self_rename: None,
+    };
     let _ = v.visit_expr(expr);
 }
 
@@ -4963,7 +5074,7 @@ mod test {
         };
         let err = mono_err(input);
         assert!(
-            err.contains("requires every method-level generic argument to be one of the enclosing"),
+            err.contains("requires every method-level generic argument to be a bare reference to"),
             "Expected the shipped-template fence, got: {err}"
         );
         assert!(
@@ -4996,7 +5107,7 @@ mod test {
         };
         let err = mono_err(input);
         assert!(
-            err.contains("Mixing concrete and parameter arguments is not yet expressible"),
+            err.contains("mixing mapped slots with concrete arguments is not yet expressible"),
             "Expected the shipped-template fence for unmapped args, got: {err}"
         );
         assert!(

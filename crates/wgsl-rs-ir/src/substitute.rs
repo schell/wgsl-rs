@@ -1364,13 +1364,32 @@ pub struct Rewrite {
     pub instance_name: String,
 }
 
+/// Canonical bucketed view of an argument list, types first then consts
+/// — the comparison order shared by a rewrite specification and a call
+/// site's (post-substitution) argument list, so written order between
+/// kinds never splits a match.
+fn bucket_generic_args(args: &[GenericArg]) -> Vec<&GenericArg> {
+    let mut out: Vec<&GenericArg> = args
+        .iter()
+        .filter(|a| matches!(a, GenericArg::Type(_)))
+        .collect();
+    out.extend(args.iter().filter(|a| !matches!(a, GenericArg::Type(_))));
+    out
+}
+
 impl Rewrite {
     /// Whether a call site's path matches this rewrite: same self name,
     /// same method, and the (post-substitution) method segment args
-    /// identical. The equality lives here so the rewrite key semantics
+    /// identical — compared in the bucketed types-then-consts order both
+    /// sides are canonicalized to, so a call whose const slots are
+    /// written ahead of its type slots matches the same
+    /// specification another site spells in the macro's composition
+    /// order. The equality lives here so the rewrite key semantics
     /// have exactly one definition, next to the fields that make it up.
     pub fn matches_call(&self, ty: &str, method: &str, method_args: &[GenericArg]) -> bool {
-        self.self_name == ty && self.method == method && self.spec_args == method_args
+        self.self_name == ty
+            && self.method == method
+            && bucket_generic_args(self.spec_args.as_slice()) == bucket_generic_args(method_args)
     }
 }
 

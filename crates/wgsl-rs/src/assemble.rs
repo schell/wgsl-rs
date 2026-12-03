@@ -32,7 +32,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    EmittedNames, EmittedProvenance, Source, SourceError, build_instance_items,
+    EmittedNames, EmittedProvenance, MethodArgSlot, Source, SourceError, build_instance_items,
     collect_template_names, ir, resolve_template,
 };
 
@@ -508,16 +508,50 @@ fn collect_ir_instantiation<'a>(
     let mut items = items;
     let mut method_rewrites: Vec<ir::Rewrite> = Vec::new();
     for mdep in template.method_dependencies {
-        let spec_args: Vec<ir::GenericArg> = mdep
-            .type_param_mapping
-            .iter()
-            .map(|&i| ir::GenericArg::Type(type_args[i].clone()))
-            .collect();
+        // Per-slot argument values, in call order: a type slot binds
+        // from the caller's concrete types, a const slot from the
+        // caller's consts. Either index out of range is loud here
+        // rather than silently zipping a short tail.
+        let mut spec_args: Vec<ir::GenericArg> = Vec::with_capacity(mdep.arg_slots.len());
+        for slot in mdep.arg_slots {
+            let arg = match slot {
+                MethodArgSlot::CallerTypeParam(k) => {
+                    let Some(t) = type_args.get(*k) else {
+                        return Err(SourceError::UnresolvedTemplateCall {
+                            source_name: source.name.to_string(),
+                            message: format!(
+                                "method dependency '{}::{}' maps an argument to the enclosing \
+                                 template's type parameter {}, but this instantiation was not \
+                                 given that many type arguments",
+                                mdep.self_name, mdep.method, k
+                            ),
+                        });
+                    };
+                    ir::GenericArg::Type(t.clone())
+                }
+                MethodArgSlot::CallerConstParam(k) => {
+                    let Some(c) = const_args.get(*k) else {
+                        return Err(SourceError::UnresolvedTemplateCall {
+                            source_name: source.name.to_string(),
+                            message: format!(
+                                "method dependency '{}::{}' maps an argument to the enclosing \
+                                 template's const parameter {}, but this instantiation was not \
+                                 given that many const arguments",
+                                mdep.self_name, mdep.method, k
+                            ),
+                        });
+                    };
+                    ir::GenericArg::Const(ir::ConstArg::Value(*c))
+                }
+            };
+            spec_args.push(arg);
+        }
         let (instance_name, chunk) = crate::instantiate_method_dep(
             source,
             mdep,
             type_args,
-            mangled_type_args,
+            const_args,
+            &spec_args,
             seen,
             emitted_names,
         )?;

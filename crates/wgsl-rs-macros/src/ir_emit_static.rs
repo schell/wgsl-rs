@@ -409,12 +409,15 @@ fn static_type(p: &TokenStream, t: &ir::Type) -> TokenStream {
             let e = static_type(p, elem);
             quote! { #p::static_ir::StaticType::Atomic { elem: &#e } }
         }
-        ir::Type::Struct { name, type_args } => {
-            let args: Vec<_> = type_args.iter().map(|t| static_type(p, t)).collect();
+        ir::Type::Struct { name, generic_args } => {
+            let args: Vec<_> = generic_args
+                .iter()
+                .map(|arg| static_generic_arg(p, arg))
+                .collect();
             quote! {
                 #p::static_ir::StaticType::Struct {
                     name: #name,
-                    type_args: &[#(#args),*],
+                    generic_args: &[#(#args),*],
                 }
             }
         }
@@ -484,47 +487,70 @@ fn static_lit(p: &TokenStream, l: &ir::Lit) -> TokenStream {
     }
 }
 
+/// Emit one `StaticGenericArg` mirror value: types through the static
+/// type emitter, concrete const values inline, and const-param
+/// references as static string slices — the borrowed mirror of the
+/// runtime-owned slot.
+fn static_generic_arg(p: &TokenStream, arg: &ir::GenericArg) -> TokenStream {
+    match arg {
+        ir::GenericArg::Type(t) => {
+            let t = static_type(p, t);
+            quote! { #p::static_ir::StaticGenericArg::Type(&#t) }
+        }
+        ir::GenericArg::Const(ir::ConstArg::Value(value)) => {
+            let v = match value {
+                ir::ConstValue::Int(n) => quote! { #p::ConstValue::Int(#n) },
+                ir::ConstValue::Bool(b) => quote! { #p::ConstValue::Bool(#b) },
+            };
+            quote! {
+                #p::static_ir::StaticGenericArg::Const(
+                    #p::static_ir::StaticConstArg::Value(#v)
+                )
+            }
+        }
+        ir::GenericArg::Const(ir::ConstArg::Param(name)) => {
+            quote! {
+                #p::static_ir::StaticGenericArg::Const(
+                    #p::static_ir::StaticConstArg::Param(#name)
+                )
+            }
+        }
+    }
+}
+
 fn static_fn_path(p: &TokenStream, f: &ir::FnPath) -> TokenStream {
     match f {
-        ir::FnPath::Ident { name, type_args } => {
-            let ta: Vec<_> = type_args.iter().map(|t| static_type(p, t)).collect();
+        ir::FnPath::Ident { name, generic_args } => {
+            let args: Vec<_> = generic_args
+                .iter()
+                .map(|arg| static_generic_arg(p, arg))
+                .collect();
             quote! {
                 #p::static_ir::StaticFnPath::Ident {
                     name: #name,
-                    type_args: &[#(#ta),*],
+                    generic_args: &[#(#args),*],
                 }
             }
         }
         ir::FnPath::TypeMethod {
             ty,
             method,
-            type_args: struct_type_args,
-            method_type_args,
-            method_const_args,
+            struct_args,
+            method_args,
         } => {
-            let static_struct_type_args: Vec<_> =
-                struct_type_args.iter().map(|t| static_type(p, t)).collect();
-            let static_type_args: Vec<TokenStream> = method_type_args
+            let static_struct_args: Vec<_> = struct_args
                 .iter()
-                .map(|arg| static_type(p, arg))
+                .map(|arg| static_generic_arg(p, arg))
                 .collect();
-            let static_const_args: Vec<TokenStream> = method_const_args
+            let static_method_args: Vec<_> = method_args
                 .iter()
-                .map(|value| match value {
-                    ir::ConstValue::Int(n) => {
-                        quote! { #p::ConstValue::Int(#n) }
-                    }
-                    ir::ConstValue::Bool(b) => {
-                        quote! { #p::ConstValue::Bool(#b) }
-                    }
-                })
+                .map(|arg| static_generic_arg(p, arg))
                 .collect();
             quote! { #p::static_ir::StaticFnPath::TypeMethod {
                 ty: #ty,
                 method: #method,
-                type_args: &[#(#static_struct_type_args),*],
-                method_type_args: &[#(#static_type_args),*],
-                method_const_args: &[#(#static_const_args),*],
+                struct_args: &[#(#static_struct_args),*],
+                method_args: &[#(#static_method_args),*],
             } }
         }
     }
@@ -604,15 +630,18 @@ fn static_expr(p: &TokenStream, e: &ir::Expr) -> TokenStream {
         }
         ir::Expr::Struct {
             name,
-            type_args,
+            generic_args,
             fields,
         } => {
-            let ta: Vec<_> = type_args.iter().map(|t| static_type(p, t)).collect();
+            let args: Vec<_> = generic_args
+                .iter()
+                .map(|arg| static_generic_arg(p, arg))
+                .collect();
             let fs: Vec<_> = fields.iter().map(|f| static_field_value(p, f)).collect();
             quote! {
                 #p::static_ir::StaticExpr::Struct {
                     name: #name,
-                    type_args: &[#(#ta),*],
+                    generic_args: &[#(#args),*],
                     fields: &[#(#fs),*],
                 }
             }

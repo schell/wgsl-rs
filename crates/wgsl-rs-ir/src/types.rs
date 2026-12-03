@@ -397,7 +397,10 @@ pub enum Type {
     /// `atomic<T>`.
     Atomic { elem: Box<Type> },
     /// A user-defined struct, possibly generic with type arguments.
-    Struct { name: String, type_args: Vec<Type> },
+    Struct {
+        name: String,
+        generic_args: Vec<GenericArg>,
+    },
     /// A pointer type `ptr<address_space, T>`.
     Ptr {
         address_space: AddressSpace,
@@ -653,62 +656,34 @@ pub enum UnOp {
 #[derive(Clone, Debug, PartialEq)]
 pub enum FnPath {
     /// A free-function call path, e.g. `choose::<u32>(..)`: the call's
-    /// type arguments ride on the path (`type_args`), empty for plain
-    /// calls.
+    /// turbofish arguments ride on the path (`generic_args`), empty for
+    /// plain calls.
     Ident {
         name: String,
-        /// The call's turbofish type arguments (`choose::<u32>(..)`).
-        type_args: Vec<Type>,
+        /// The call's turbofish type and const arguments (`choose::<u32>(..)`).
+        generic_args: Vec<GenericArg>,
     },
     /// A `Type::method(..)` call path.
     TypeMethod {
         ty: String,
         method: String,
         /// The struct-segment turbofish arguments
-        /// (`Pair::<f32>::method::<u32>(..)`). Consumed by struct
-        /// instantiation (renamed into `ty` in lockstep) — empty in
-        /// concrete WGSL, where a leftover would render as a bogus suffix
-        /// on the mangled name.
-        type_args: Vec<Type>,
-        /// The method segment's own type arguments, preserved for runtime
-        /// method-instantiation (wgslrs-17.6): a shipped template body may
-        /// carry `Type::method::<T>(...)` calls whose arguments map
-        /// positionally onto the enclosing template's parameters. The
-        /// runtime instantiation substitutes them and the renderer composes
-        /// the instance name from the (substituted) args, so symbolic args
-        /// render placeholder names only in template previews, never in
-        /// concrete WGSL. Macro-time instantiation rewrites such calls to
+        /// (`Pair::<f32>::method(..)`). Consumed by struct
+        /// instantiation — empty in concrete WGSL, where a
+        /// leftover would render as a bogus suffix on the mangled name.
+        struct_args: Vec<GenericArg>,
+        /// The method segment's own type or const generic arguments, preserved
+        /// for runtime method-instantiation (wgslrs-17.6): a shipped
+        /// template body may carry `Type::method::<T>(...)` calls whose
+        /// arguments map positionally onto the enclosing template's
+        /// parameters. The runtime instantiation substitutes them and
+        /// the renderer composes the instance name from the
+        /// (substituted) args, so symbolic args render placeholder
+        /// names only in template previews, never in concrete WGSL.
+        /// Macro-time instantiation rewrites such calls to
         /// `FnPath::Ident` and clears these.
-        method_type_args: Vec<Type>,
-        /// The method segment's own const arguments (already concrete
-        /// values; const params on method turbofish are not runtime-mapped
-        /// and stay fenced at the macro crate).
-        method_const_args: Vec<ConstValue>,
+        method_args: Vec<GenericArg>,
     },
-}
-
-impl FnPath {
-    /// Attaches the call's type-segment turbofish arguments, keeping every
-    /// argument list owned by the path: the fn-template turbofish on an
-    /// `Ident` call, the struct-segment turbofish on a `TypeMethod` call.
-    pub fn with_type_args(self, type_args: Vec<Type>) -> Self {
-        match self {
-            FnPath::Ident { name, .. } => FnPath::Ident { name, type_args },
-            FnPath::TypeMethod {
-                ty,
-                method,
-                method_type_args,
-                method_const_args,
-                ..
-            } => FnPath::TypeMethod {
-                ty,
-                method,
-                type_args,
-                method_type_args,
-                method_const_args,
-            },
-        }
-    }
 }
 
 /// A struct expression field: `name: expr` or shorthand `name`.
@@ -758,10 +733,13 @@ pub enum Expr {
         params: Vec<Expr>,
     },
     /// A struct construction expression. Fields are kept by name in the IR;
-    /// the renderer drops the names and emits positional arguments.
+    /// the renderer drops the names and emits positional arguments. The
+    /// generic-argument list is the merged positional list (`Grid::<T, D>`
+    /// keeps one list); at render time the name is already monomorphized
+    /// and the arguments are ignored.
     Struct {
         name: String,
-        type_args: Vec<Type>,
+        generic_args: Vec<GenericArg>,
         fields: Vec<FieldValue>,
     },
     FieldAccess {

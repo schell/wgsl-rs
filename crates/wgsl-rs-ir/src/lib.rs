@@ -37,9 +37,10 @@ pub use render::{
     render_module, render_stmt, render_type,
 };
 pub use substitute::{
-    UnresolvedTemplateRef, find_unresolved_template_refs, rename_items, rewrite_method_calls,
-    substitute_consts, substitute_consts_in_items, substitute_items, substitute_types,
-    type_to_ident, validate_binding_addresses,
+    Rewrite, UnresolvedTemplateRef, const_value_to_ident, find_unresolved_template_refs,
+    rename_items, resolve_free_fn_calls, rewrite_method_calls, substitute_consts,
+    substitute_consts_in_items, substitute_items, substitute_types, type_to_ident,
+    validate_binding_addresses,
 };
 pub use suffix::{
     FnSig, TypeImports, fn_signatures, fn_signatures_in_items, suffix_items,

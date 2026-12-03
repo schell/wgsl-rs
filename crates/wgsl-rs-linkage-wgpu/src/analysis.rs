@@ -62,6 +62,9 @@ pub enum Error {
         has_type_args: bool,
     },
 
+    #[snafu(display("{message}"))]
+    UnresolvedTemplateCall { message: String },
+
     #[snafu(display(
         "{module}::bind_group_{group}: missing binding resource for declared name {name:?}"
     ))]
@@ -158,6 +161,9 @@ impl From<SourceError<'_>> for Error {
                 mangled_type_args,
                 available: Vec::new(),
             },
+            SourceError::UnresolvedTemplateCall { message, .. } => {
+                Error::UnresolvedTemplateCall { message }
+            }
         }
     }
 }
@@ -634,7 +640,7 @@ fn type_layout(ty: &ir::Type, module: &ir::Module) -> TypeLayout {
             }
         }
         ir::Type::Atomic { elem } => type_layout(elem, module),
-        ir::Type::Struct { name, type_args } => struct_layout(name, type_args, module),
+        ir::Type::Struct { name, generic_args } => struct_layout(name, generic_args, module),
         ir::Type::Ptr { .. } => TypeLayout { size: 0, align: 1 },
         // Samplers, textures, and type parameters aren't host-shareable.
         // Return a zero layout so the analyzer doesn't choke.
@@ -686,8 +692,8 @@ fn matrix_layout(columns: u8, rows: u8) -> TypeLayout {
     }
 }
 
-fn struct_layout(name: &str, type_args: &[ir::Type], module: &ir::Module) -> TypeLayout {
-    let Some(s) = find_struct(name, type_args, module) else {
+fn struct_layout(name: &str, generic_args: &[ir::GenericArg], module: &ir::Module) -> TypeLayout {
+    let Some(s) = find_struct(name, generic_args, module) else {
         return TypeLayout { size: 0, align: 1 };
     };
     let mut offset: u64 = 0;
@@ -713,7 +719,7 @@ fn struct_layout(name: &str, type_args: &[ir::Type], module: &ir::Module) -> Typ
 /// must pre-substitute the IR before calling.
 fn find_struct<'a>(
     name: &str,
-    _type_args: &[ir::Type],
+    _generic_args: &[ir::GenericArg],
     module: &'a ir::Module,
 ) -> Option<&'a ir::ItemStruct> {
     module.items.iter().find_map(|i| match i {
@@ -782,7 +788,7 @@ mod stage_analysis {
         ir::Expr::FnCall {
             path: ir::FnPath::Ident {
                 name: name.to_string(),
-                type_args: Vec::new(),
+                generic_args: Vec::new(),
             },
             params,
         }
@@ -1024,9 +1030,8 @@ mod stage_analysis {
                     path: ir::FnPath::TypeMethod {
                         ty: "Foo".to_string(),
                         method: "read_uniform".to_string(),
-                        type_args: Vec::new(),
-                        method_type_args: Vec::new(),
-                        method_const_args: Vec::new(),
+                        struct_args: Vec::new(),
+                        method_args: Vec::new(),
                     },
                     params: Vec::new(),
                 })],

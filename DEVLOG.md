@@ -2732,3 +2732,52 @@ method and type substitution now re-tokenize them and replace parameter
 identifiers with concrete spellings, so extensions like crabslab's
 `slab_read!(T, ..)` receive substituted args (which use the WGSL alias
 spelling, e.g. `vec4f`).
+
+### 2026-12-03: One merged generic-argument list, positionally, end to end
+
+**Problem.** Turbofish arguments existed as parallel kind vecs at every
+layer (`type_args` + `const_args` on calls, `method_type_args` +
+`method_const_args` on paths, two ctor lists), and a bare ident naming an
+entry point's const parameter fell through `Type::parse`'s struct
+fallback into `Type::Struct { ident: "D" }`. The const-blind call then
+stamped `_axis_mul_D` with an empty consts map and failed naga with "no
+definition in scope", far from the source. The parallel-vec shape made
+this silent: every conversion site had an untyped `..` pattern that
+dropped whichever bucket it didn't name.
+
+**Decision.** Call sites, struct references, and struct constructors all
+carry ONE merged positional list: parse-side `GenericArg::Type(Type) |
+Const { Param(encoded), Value }`, mirrored at IR by `GenericArg { Type,
+Const(ConstArg) }` — and, as of this arc, on `Type::Struct` and
+`Expr::Struct` in the IR too, so every layer downstream of parse can
+represent and bind both kinds. `Param` carries the positional encoded
+name (`{fn}_c{i}` for entry points), which is directly the runtime
+consts-map key; kind mismatches against the declaration are loud errors,
+never re-typing.
+
+**Macro/runtime contract.** Calls whose arguments are all concrete stamp
+at macro time; calls carrying a `ConstArg::Param` are RESOLVER-OWNED:
+they ship through IR untouched (macro passes must neither key, enqueue,
+nor rewrite them) and the runtime binds them while assembling an
+instantiated module — `assemble_ir_resolved` walks the source's own
+items, binds slots from the builder's type/consts maps, composes
+`mangle([name, type args…, const args…])`, and stamps the target
+instance through the same pipeline cross-source instantiations use, so
+provenance dedup and the authored-collision check apply unchanged.
+Leftover unbindable slots fail loudly. Two spelling rules are
+load-bearing and deliberate: instance-name composition is BUCKETED
+(types then consts — matching `build_instance_items`, which composes
+from parallel vectors and loses written order), while the fn-path suffix
+loop and TypeMethod composition spell per-slot identifier forms
+(`const_value_to_ident` negatives, raw encoded names for `Param`s).
+Mixed method calls (some args concrete, some params) still fence: the
+`MethodTemplateDep` record only expresses positional type parameters,
+with no literal or const slots; extending that alphabet is the natural
+next step if demand appears.
+
+**Why not earlier.** The unification had to land below every consumer at
+once: a half-migrated layer re-creates exactly the silent-drop class
+this kills. The committed fixture (`free_fn_const_generics_with_resources`)
+pins the bug: its three `__validate_wgsl_instantiated_*` tests only pass
+when parse, IR, static mirror, monomorphization, the runtime resolver,
+and the renderer all agree on one list shape.

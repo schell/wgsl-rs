@@ -758,12 +758,12 @@ fn instantiate_template_into<'a>(
     // shipped call carries after substitution) so a body calling the
     // same method with two different mappings targets two different
     // instances.
-    let mut method_rewrites: Vec<(String, String, Vec<ir::Type>, String)> = Vec::new();
+    let mut method_rewrites: Vec<ir::Rewrite> = Vec::new();
     for mdep in template.method_dependencies {
-        let spec_args: Vec<ir::Type> = mdep
+        let spec_args: Vec<ir::GenericArg> = mdep
             .type_param_mapping
             .iter()
-            .map(|&i| type_args[i].clone())
+            .map(|&i| ir::GenericArg::Type(type_args[i].clone()))
             .collect();
         let (instance_name, chunk) = instantiate_method_dep(
             source,
@@ -783,12 +783,12 @@ fn instantiate_template_into<'a>(
             }
             out.push_str(&ir::render_items(&resolved_chunk));
         }
-        method_rewrites.push((
-            mdep.self_name.to_string(),
-            mdep.method.to_string(),
+        method_rewrites.push(ir::Rewrite {
+            self_name: mdep.self_name.to_string(),
+            method: mdep.method.to_string(),
             spec_args,
             instance_name,
-        ));
+        });
     }
     ir::rewrite_method_calls(&mut items, &method_rewrites);
 
@@ -3839,7 +3839,7 @@ mod test {
                         annotation: ir::ReturnTypeAnnotation::None,
                         ty: ir::Type::Struct {
                             name: "Hidden".to_string(),
-                            type_args: vec![],
+                            generic_args: vec![],
                         },
                     },
                     block: ir::Block { stmts: vec![] },
@@ -4593,7 +4593,7 @@ mod test {
                         annotation: ir::ReturnTypeAnnotation::None,
                         ty: ir::Type::Struct {
                             name: "hidden".to_string(),
-                            type_args: vec![],
+                            generic_args: vec![],
                         },
                     },
                     block: ir::Block { stmts: vec![] },
@@ -4650,7 +4650,7 @@ mod test {
                                 expr: ir::Expr::FnCall {
                                     path: ir::FnPath::Ident {
                                         name: "id".to_string(),
-                                        type_args: vec![],
+                                        generic_args: vec![],
                                     },
                                     params: vec![],
                                 },

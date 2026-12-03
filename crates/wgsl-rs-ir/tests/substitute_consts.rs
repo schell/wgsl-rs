@@ -103,7 +103,7 @@ fn negative_const_in_min_max_clamp() {
     let call = |name: &str, params: Vec<Expr>| Expr::FnCall {
         path: FnPath::Ident {
             name: name.to_string(),
-            type_args: vec![],
+            generic_args: vec![],
         },
         params,
     };

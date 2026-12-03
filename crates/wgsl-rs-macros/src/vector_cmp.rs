@@ -40,8 +40,8 @@
 
 use crate::{
     parse::{
-        self, BinOp, Block, Expr, FnPath, ImplItem, Item, ItemConst, ItemFn, Lit, ReturnType,
-        ScalarType, Stmt, Type, UnOp,
+        self, BinOp, Block, Expr, FnPath, GenericArg, ImplItem, Item, ItemConst, ItemFn, Lit,
+        ReturnType, ScalarType, Stmt, Type, UnOp,
     },
     parse_visitor::{self, ParseVisitorMut},
 };
@@ -443,8 +443,12 @@ impl Symbols {
                 _ => None,
             },
             Expr::FnCall {
-                path: FnPath::Ident(f),
-                type_args,
+                path:
+                    FnPath::Ident {
+                        ident: f,
+                        generic_args,
+                        ..
+                    },
                 params,
                 ..
             } => {
@@ -476,8 +480,7 @@ impl Symbols {
                 // `vec2::<f32>(...)` style: the turbofish supplies the
                 // scalar type.
                 if matches!(name.as_str(), "vec2" | "vec3" | "vec4")
-                    && type_args.len() == 1
-                    && let Type::Scalar { ty, .. } = &type_args[0]
+                    && let [GenericArg::Type(Type::Scalar { ty, .. })] = generic_args.as_slice()
                     && let Some(elements) = name.chars().nth(3).and_then(|c| c.to_digit(10))
                 {
                     return Some(vector_ty(elements as u8, *ty, e.span()));
@@ -501,8 +504,7 @@ impl Symbols {
             }
             Expr::Struct { ident, .. } => Some(Type::Struct {
                 ident: ident.clone(),
-                type_args: Vec::new(),
-                const_args: Vec::new(),
+                generic_args: Vec::new(),
             }),
             Expr::FieldAccess { base, field, .. } => match self.infer(base, locals)? {
                 Type::Struct { ident, .. } => self
@@ -600,9 +602,10 @@ impl<'a> VectorCmpPass<'a> {
                 rhs,
             });
             let all = Expr::FnCall {
-                path: FnPath::Ident(Ident::new("all", span)),
-                type_args: Vec::new(),
-                const_args: Vec::new(),
+                path: FnPath::Ident {
+                    ident: Ident::new("all", span),
+                    generic_args: Vec::new(),
+                },
                 paren_token: Default::default(),
                 params,
             };

@@ -18,12 +18,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use proc_macro2::Span;
 use syn::Ident;
-use wgsl_rs_ir::{ConstValue, mangle};
+use wgsl_rs_ir::{ConstArg, ConstValue, mangle};
 
 use crate::{
     parse::{
-        Block, Expr, FnPath, Item, ItemFn, ItemImpl, ItemMod, ItemStruct, Lit, ReturnType,
-        ScalarType, Stmt, Type, UnOp,
+        Block, Expr, FnPath, GenericArg, Item, ItemFn, ItemImpl, ItemMod, ItemStruct, Lit,
+        ReturnType, ScalarType, Stmt, Type, UnOp,
     },
     parse_visitor::{self, ParseVisitorMut},
 };
@@ -127,21 +127,28 @@ struct NormalizeOwnStructCallsVisitor<'a> {
 impl ParseVisitorMut for NormalizeOwnStructCallsVisitor<'_> {
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), crate::parse::Error> {
         if let Expr::FnCall {
-            path: FnPath::TypeMethod { ty, qself_ty, .. },
-            type_args,
-            const_args,
+            path:
+                FnPath::TypeMethod {
+                    ty,
+                    qself_ty,
+                    struct_args,
+                    ..
+                },
             ..
         } = expr
             && qself_ty.is_none()
             && ty == self.base
-            && const_args.is_empty()
-            && type_args.len() == self.params.len()
-            && type_args
-                .iter()
-                .zip(self.params.iter())
-                .all(|(ta, p)| matches!(ta, Type::TypeParam { ident } if ident == p))
+            // The identity application: the struct segment's arguments
+            // are the template's own type params, in declaration order.
+            // A const slot never matches (its kind differs from a
+            // `TypeParam`), so const args fall through untouched.
+            && struct_args.len() == self.params.len()
+            && struct_args.iter().zip(self.params.iter()).all(|(arg, p)| {
+                matches!(arg,
+                    GenericArg::Type(Type::TypeParam { ident }) if ident == p)
+            })
         {
-            type_args.clear();
+            struct_args.clear();
         }
         parse_visitor::walk_expr(self, expr)
     }
@@ -946,8 +953,7 @@ impl MonoCtx {
         let template = self.templates[&request.key.fn_name].clone();
         let mangled_name = mangle_name(
             &request.key.fn_name,
-            &request.concrete_types,
-            &request.concrete_consts,
+            &merge_generic_args(&request.concrete_types, &request.concrete_consts),
         )?;
 
         // Check for name collisions
@@ -1049,7 +1055,10 @@ impl MonoCtx {
                 struct_type_args,
                 struct_const_args,
             } => {
-                let mangled_self = mangle_name(struct_name, struct_type_args, struct_const_args)?;
+                let mangled_self = mangle_name(
+                    struct_name,
+                    &merge_generic_args(struct_type_args, struct_const_args),
+                )?;
                 let (template, impl_type_params, impl_const_params) = {
                     let impl_blocks = self.impl_templates.get(struct_name).ok_or_else(|| {
                         crate::parse::Error::unsupported(
@@ -1111,8 +1120,7 @@ impl MonoCtx {
                     "Self".to_string(),
                     Type::Struct {
                         ident: Ident::new(&mangled_self, request.span),
-                        type_args: vec![],
-                        const_args: vec![],
+                        generic_args: vec![],
                     },
                 );
                 let struct_consts: BTreeMap<String, ConstValue> = impl_const_params
@@ -1127,8 +1135,7 @@ impl MonoCtx {
         let full_name = mangle_method_name(
             &mangled_self,
             &request.method,
-            &request.method_type_args,
-            &request.method_const_args,
+            &merge_generic_args(&request.method_type_args, &request.method_const_args),
         )?;
 
         // Check for name collisions
@@ -1195,8 +1202,7 @@ impl MonoCtx {
         let template = self.struct_templates[&request.key.fn_name].clone();
         let mangled_name = mangle_name(
             &request.key.fn_name,
-            &request.concrete_types,
-            &request.concrete_consts,
+            &merge_generic_args(&request.concrete_types, &request.concrete_consts),
         )?;
 
         // Check for name collisions
@@ -1265,8 +1271,7 @@ impl MonoCtx {
                     "Self".to_string(),
                     Type::Struct {
                         ident: Ident::new(&mangled_name, proc_macro2::Span::call_site()),
-                        type_args: vec![],
-                        const_args: vec![],
+                        generic_args: vec![],
                     },
                 );
                 let impl_consts: BTreeMap<String, ConstValue> = impl_template
@@ -1391,8 +1396,7 @@ impl MonoCtx {
                                 _impl_token: <syn::Token![impl]>::default(),
                                 self_ty: crate::parse::Type::Struct {
                                     ident: Ident::new(&mangled_name, t.ident.span()),
-                                    type_args: Vec::new(),
-                                    const_args: Vec::new(),
+                                    generic_args: Vec::new(),
                                 },
                                 _brace_token: syn::token::Brace::default(),
                                 items: vec![alias_item],
@@ -1684,53 +1688,48 @@ struct ShipMethodRewrite<'a> {
 
 impl ParseVisitorMut for ShipMethodRewrite<'_> {
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), crate::parse::Error> {
-        if let Expr::FnCall {
-            path,
-            type_args,
-            const_args,
-            ..
-        } = expr
+        if let Expr::FnCall { path, .. } = expr
             && let FnPath::TypeMethod {
                 ty,
                 method,
-                method_type_args,
-                method_const_args,
+                struct_args,
+                method_args,
                 ..
             } = path
-            && (!method_type_args.is_empty() || !method_const_args.is_empty())
+            // and it has some turbofish method arguments like `T::my_func::<u32>()`
+            && !method_args.is_empty()
         {
-            // The runtime-mappable shape: a call on a CONCRETE self type
-            // (`Counter::add::<T>(..)`) whose method-level type args are
-            // all enclosing template parameters. Record the dependency
-            // and leave the call in the shipped body for the runtime
-            // instantiator to substitute and rewrite.
-            if method_const_args.is_empty()
-                && type_args.is_empty()
-                && const_args.is_empty()
+            let ty_name = ty.to_string();
+            let method_name = method.to_string();
+            // The mappable shape: a call on a concrete self type with an
+            // empty struct segment, whose method-level arguments are all
+            // enclosing template type parameters. Record the positional
+            // dependency and leave the symbolic call in the shipped body;
+            // the runtime instantiator substitutes the caller's concrete
+            // types into `spec_args`, stamps the method instance, and
+            // rewrites the call there.
+            if struct_args.is_empty()
                 && !self.struct_templates.contains_key(&ty.to_string())
-                && method_type_args.iter().all(|arg| {
-                    matches!(arg, Type::TypeParam { ident }
-                        if self.enclosing_params.contains(&ident.to_string()))
+                && method_args.iter().all(|arg| match arg {
+                    GenericArg::Type(Type::TypeParam { ident }) => {
+                        self.enclosing_params.contains(&ident.to_string())
+                    }
+                    _ => false,
                 })
             {
-                let template_name = mangle(&[&ty.to_string(), &method.to_string()]);
-                let mapping: Vec<usize> = method_type_args
-                    .iter()
-                    .map(|arg| {
-                        let ident = match arg {
-                            Type::TypeParam { ident } => ident.to_string(),
-                            // Exhausted by the predicate above; the arm
-                            // names no variant to stay Display-free.
-                            _ => unreachable!(
-                                "method arg was checked to be a type param by mappable()"
-                            ),
-                        };
+                let template_name = mangle(&[&ty_name, &method_name]);
+                let mut mapping: Vec<usize> = Vec::with_capacity(method_args.len());
+                for arg in method_args.iter() {
+                    let GenericArg::Type(Type::TypeParam { ident }) = arg else {
+                        unreachable!("method arg was checked to be a type param by mappable()");
+                    };
+                    mapping.push(
                         self.enclosing_params
                             .iter()
-                            .position(|p| p == &ident)
-                            .expect("method arg was checked to be an enclosing template param")
-                    })
-                    .collect();
+                            .position(|p| p == &ident.to_string())
+                            .expect("method arg was checked to be an enclosing template param"),
+                    );
+                }
                 let key = (template_name.clone(), mapping.clone());
                 if self.method_deps_seen.insert(key) {
                     self.method_deps.push(MethodTemplateDep {
@@ -1741,46 +1740,51 @@ impl ParseVisitorMut for ShipMethodRewrite<'_> {
                     });
                 }
             } else {
-                let symbolic = method_type_args.iter().any(contains_type_param)
-                    || (self.struct_templates.contains_key(&ty.to_string())
-                        && type_args.iter().any(contains_type_param));
+                let symbolic = method_args.iter().any(GenericArg::is_symbolic)
+                    || (self.struct_templates.contains_key(&ty_name)
+                        && struct_args.iter().any(GenericArg::is_symbolic));
                 if symbolic {
                     return Err(crate::parse::Error::unsupported(
                         ty.span(),
                         format!(
-                            "calling generic method '{}::{}' with the enclosing template's \
-                             parameters inside a template body is not yet supported: the runtime \
-                             template instantiator requires the method's arguments to map \
-                             positionally onto the enclosing template's type parameters on a \
-                             concrete self type. Concretize the call, adjust the mapping, or move \
-                             it out of the template body",
-                            ty, method
+                            "calling generic method '{}::{}' inside a template body requires \
+                             every method-level generic argument to be one of the enclosing \
+                             template's own type parameters, all of them, on a concrete self type \
+                             with no struct turbofish. Supported shapes are fully concrete calls \
+                             and all-parameters calls. Mixing concrete and parameter arguments is \
+                             not yet expressible: the runtime dependency record only maps \
+                             positional type parameters and has no slots for concrete values or \
+                             const parameters. Concretize the call entirely, map every argument \
+                             onto the enclosing template's parameters, or move the call out of \
+                             the template body",
+                            ty_name, method
                         ),
                     ));
                 }
-                let base = if self.struct_templates.contains_key(&ty.to_string()) {
-                    mangle_name(&ty.to_string(), type_args, const_args)
+                // Concrete call. Discovery ran over this same body just
+                // before this pass (see `prepare_shipped_template_item`),
+                // so the instantiation backing this call was enqueued and
+                // the name the definition side generates is exactly the
+                // name this call rewrites to: both compose
+                // `[self, method, arg components…]` via `mangle_method_name`.
+                let base = if self.struct_templates.contains_key(&ty_name) {
+                    mangle_name(&ty_name, struct_args)
                         .expect("mangle_name should not fail for concrete types")
                 } else {
-                    crate::parse::builtin_wgsl_type_name(&ty.to_string())
-                        .unwrap_or_else(|| ty.to_string())
+                    crate::parse::builtin_wgsl_type_name(&ty_name).unwrap_or(ty_name)
                 };
-                let full = mangle_method_name(
-                    &base,
-                    &method.to_string(),
-                    method_type_args,
-                    method_const_args,
-                )
-                .expect("mangle_type should not fail for concrete types");
+                let full = mangle_method_name(&base, &method.to_string(), method_args)
+                    .expect("mangle_type should not fail for concrete types");
                 // Clear the borrowed fields before the path itself is
                 // replaced: `method_type_args`/`method_const_args` borrow
                 // the path.
                 let span = ty.span();
-                method_type_args.clear();
-                method_const_args.clear();
-                type_args.clear();
-                const_args.clear();
-                *path = FnPath::Ident(Ident::new(&full, span));
+                struct_args.clear();
+                method_args.clear();
+                *path = FnPath::Ident {
+                    ident: Ident::new(&full, span),
+                    generic_args: vec![],
+                };
             }
         }
         parse_visitor::walk_expr(self, expr)
@@ -1799,11 +1803,10 @@ impl ParseVisitorMut for MonoCtx {
     fn visit_type(&mut self, ty: &mut Type) -> Result<(), crate::parse::Error> {
         if let Type::Struct {
             ident,
-            type_args,
-            const_args,
+            generic_args,
             ..
         } = ty
-            && (!type_args.is_empty() || !const_args.is_empty())
+            && !generic_args.is_empty()
         {
             let struct_name = ident.to_string();
             // We use the ident's span as the diagnostic site — the
@@ -1814,8 +1817,7 @@ impl ParseVisitorMut for MonoCtx {
             let span = ident.span();
             if let Some(template) = self.struct_templates.get(&struct_name) {
                 let total_params = template.type_params.len() + template.const_params.len();
-                let total_args = type_args.len() + const_args.len();
-                if total_params != total_args {
+                if total_params != generic_args.len() {
                     return Err(crate::parse::Error::unsupported(
                         span,
                         format!(
@@ -1825,26 +1827,31 @@ impl ParseVisitorMut for MonoCtx {
                             total_params,
                             template.type_params.len(),
                             template.const_params.len(),
-                            total_args
+                            generic_args.len()
                         ),
                     ));
                 }
-                if type_args.iter().all(|ta| !contains_type_param(ta)) {
+                // Symbolic slots (type params, const params) resolve
+                // transitively when the enclosing template is stamped;
+                // a const-param slot is resolver-owned (bound at runtime
+                // from the entry point's consts map).
+                if generic_args_concrete(generic_args) {
+                    let (types, consts) = split_generic_args(generic_args);
                     let key = InstKey {
                         fn_name: struct_name.clone(),
-                        type_args: type_args
+                        type_args: types
                             .iter()
                             .map(type_to_key)
                             .collect::<Result<Vec<_>, _>>()?,
-                        const_args: const_args.clone(),
+                        const_args: consts.clone(),
                     };
                     if !self.struct_seen.contains(&key) {
                         self.struct_seen.insert(key.clone());
                         self.struct_queue.push_back(StructInstRequest {
                             key,
                             span,
-                            concrete_types: type_args.clone(),
-                            concrete_consts: const_args.clone(),
+                            concrete_types: types,
+                            concrete_consts: consts,
                         });
                     }
                 }
@@ -1897,31 +1904,23 @@ impl ParseVisitorMut for MonoCtx {
             } => self.visit_type(qty)?,
             _ => {}
         }
-        if let Expr::FnCall {
-            path,
-            type_args,
-            const_args,
-            params,
-            ..
-        } = expr
-        {
-            let has_struct_args = !type_args.is_empty() || !const_args.is_empty();
-            let has_method_args = match &*path {
+        if let Expr::FnCall { path, params, .. } = expr {
+            let has_args = match &*path {
+                FnPath::Ident { generic_args, .. } => !generic_args.is_empty(),
                 FnPath::TypeMethod {
-                    method_type_args,
-                    method_const_args,
+                    struct_args,
+                    method_args,
                     ..
-                } => !method_type_args.is_empty() || !method_const_args.is_empty(),
-                FnPath::Ident(_) => false,
+                } => !struct_args.is_empty() || !method_args.is_empty(),
             };
-            if !has_struct_args && !has_method_args {
+            if !has_args {
                 // Bare call: unresolved-turbofish checks live in
                 // `CheckUnresolvedVisitor` (post-`apply`).
                 parse_visitor::walk_expr(self, expr)?;
                 return Ok(());
             }
-            let span = match path {
-                FnPath::Ident(id) => id.span(),
+            let span = match &*path {
+                FnPath::Ident { ident, .. } => ident.span(),
                 FnPath::TypeMethod { ty, .. } => ty.span(),
             };
 
@@ -1935,8 +1934,8 @@ impl ParseVisitorMut for MonoCtx {
             if let FnPath::TypeMethod {
                 ty,
                 method,
-                method_type_args,
-                method_const_args,
+                struct_args,
+                method_args,
                 ..
             } = path
             {
@@ -1944,8 +1943,7 @@ impl ParseVisitorMut for MonoCtx {
                 if let Some(struct_tmpl) = self.struct_templates.get(&ty_name) {
                     let total_params =
                         struct_tmpl.type_params.len() + struct_tmpl.const_params.len();
-                    let total_args = type_args.len() + const_args.len();
-                    if total_params != total_args {
+                    if total_params != struct_args.len() {
                         return Err(crate::parse::Error::unsupported(
                             span,
                             format!(
@@ -1955,26 +1953,27 @@ impl ParseVisitorMut for MonoCtx {
                                 total_params,
                                 struct_tmpl.type_params.len(),
                                 struct_tmpl.const_params.len(),
-                                total_args
+                                struct_args.len()
                             ),
                         ));
                     }
-                    if type_args.iter().all(|ta| !contains_type_param(ta)) {
+                    if generic_args_concrete(struct_args) {
+                        let (types, consts) = split_generic_args(struct_args);
                         let key = InstKey {
                             fn_name: ty_name.clone(),
-                            type_args: type_args
+                            type_args: types
                                 .iter()
                                 .map(type_to_key)
                                 .collect::<Result<Vec<_>, _>>()?,
-                            const_args: const_args.clone(),
+                            const_args: consts.clone(),
                         };
                         if !self.struct_seen.contains(&key) {
                             self.struct_seen.insert(key.clone());
                             self.struct_queue.push_back(StructInstRequest {
                                 key,
                                 span,
-                                concrete_types: type_args.clone(),
-                                concrete_consts: const_args.clone(),
+                                concrete_types: types,
+                                concrete_consts: consts,
                             });
                         }
                     }
@@ -1993,7 +1992,7 @@ impl ParseVisitorMut for MonoCtx {
                                 })
                             })
                         });
-                    if has_method_args {
+                    if !method_args.is_empty() {
                         if !impl_has_generic_method {
                             return Err(crate::parse::Error::unsupported(
                                 span,
@@ -2004,21 +2003,23 @@ impl ParseVisitorMut for MonoCtx {
                                 ),
                             ));
                         }
-                        let all_concrete = type_args.iter().all(|ta| !contains_type_param(ta))
-                            && method_type_args.iter().all(|ta| !contains_type_param(ta));
+                        let all_concrete = generic_args_concrete(struct_args)
+                            && generic_args_concrete(method_args);
                         if all_concrete {
-                            let mut key_type_args: Vec<TypeKey> = type_args
+                            let (struct_types, struct_consts) = split_generic_args(struct_args);
+                            let (method_types, method_consts) = split_generic_args(method_args);
+                            let mut key_type_args: Vec<TypeKey> = struct_types
                                 .iter()
                                 .map(type_to_key)
                                 .collect::<Result<Vec<_>, _>>()?;
                             key_type_args.extend(
-                                method_type_args
+                                method_types
                                     .iter()
                                     .map(type_to_key)
                                     .collect::<Result<Vec<_>, _>>()?,
                             );
-                            let mut key_consts = const_args.clone();
-                            key_consts.extend(method_const_args.iter().cloned());
+                            let mut key_consts = struct_consts.clone();
+                            key_consts.extend(method_consts.iter().copied());
                             let key = InstKey {
                                 fn_name: format!("{ty_name}::{}", method),
                                 type_args: key_type_args,
@@ -2030,12 +2031,12 @@ impl ParseVisitorMut for MonoCtx {
                                     span,
                                     source: MethodSource::ViaStruct {
                                         struct_name: ty_name.clone(),
-                                        struct_type_args: type_args.clone(),
-                                        struct_const_args: const_args.clone(),
+                                        struct_type_args: struct_types.clone(),
+                                        struct_const_args: struct_consts.clone(),
                                     },
                                     method: method.to_string(),
-                                    method_type_args: method_type_args.clone(),
-                                    method_const_args: method_const_args.clone(),
+                                    method_type_args: method_types.clone(),
+                                    method_const_args: method_consts.clone(),
                                 });
                             }
                         }
@@ -2060,7 +2061,7 @@ impl ParseVisitorMut for MonoCtx {
                             ),
                         ));
                     }
-                } else if has_method_args {
+                } else if !method_args.is_empty() {
                     // The head is not a struct template: resolve against
                     // method templates keyed by the mangled head (concrete
                     // impl methods, including std-vector impls via the
@@ -2074,8 +2075,7 @@ impl ParseVisitorMut for MonoCtx {
                         .get(&(head_mangled.clone(), method.to_string()))
                     {
                         let total_params = template.type_params.len() + template.const_params.len();
-                        let total_args = method_type_args.len() + method_const_args.len();
-                        if total_params != total_args {
+                        if total_params != method_args.len() {
                             return Err(crate::parse::Error::unsupported(
                                 span,
                                 format!(
@@ -2085,18 +2085,19 @@ impl ParseVisitorMut for MonoCtx {
                                     total_params,
                                     template.type_params.len(),
                                     template.const_params.len(),
-                                    total_args
+                                    method_args.len()
                                 ),
                             ));
                         }
-                        if method_type_args.iter().all(|ta| !contains_type_param(ta)) {
+                        if generic_args_concrete(method_args) {
+                            let (method_types, method_consts) = split_generic_args(method_args);
                             let key = InstKey {
                                 fn_name: format!("{head_mangled}::{}", method),
-                                type_args: method_type_args
+                                type_args: method_types
                                     .iter()
                                     .map(type_to_key)
                                     .collect::<Result<Vec<_>, _>>()?,
-                                const_args: method_const_args.clone(),
+                                const_args: method_consts.clone(),
                             };
                             if !self.method_seen.contains(&key) {
                                 self.method_seen.insert(key.clone());
@@ -2106,8 +2107,8 @@ impl ParseVisitorMut for MonoCtx {
                                         key_self: head_mangled.clone(),
                                     },
                                     method: method.to_string(),
-                                    method_type_args: method_type_args.clone(),
-                                    method_const_args: method_const_args.clone(),
+                                    method_type_args: method_types,
+                                    method_const_args: method_consts,
                                 });
                             }
                         }
@@ -2136,16 +2137,23 @@ impl ParseVisitorMut for MonoCtx {
             }
 
             let fn_name = match &*path {
-                FnPath::Ident(id) => id.to_string(),
+                FnPath::Ident { ident, .. } => ident.to_string(),
                 FnPath::TypeMethod { ty, method, .. } => {
                     mangle(&[&ty.to_string(), &method.to_string()])
                 }
             };
+            // The argument list the template's parameters pair with: the
+            // fn turbofish on an `Ident` path, the struct segment on a
+            // `TypeMethod` path (the template name above is the mangled
+            // `Type::method` head).
+            let args = match &*path {
+                FnPath::Ident { generic_args, .. } => generic_args.as_slice(),
+                FnPath::TypeMethod { struct_args, .. } => struct_args.as_slice(),
+            };
 
             if let Some(template) = self.templates.get(&fn_name) {
                 let total_params = template.type_params.len() + template.const_params.len();
-                let total_args = type_args.len() + const_args.len();
-                if total_params != total_args {
+                if total_params != args.len() {
                     return Err(crate::parse::Error::unsupported(
                         span,
                         format!(
@@ -2154,26 +2162,27 @@ impl ParseVisitorMut for MonoCtx {
                             total_params,
                             template.type_params.len(),
                             template.const_params.len(),
-                            total_args
+                            args.len()
                         ),
                     ));
                 }
-                if type_args.iter().all(|ta| !contains_type_param(ta)) {
+                if generic_args_concrete(args) {
+                    let (types, consts) = split_generic_args(args);
                     let key = InstKey {
                         fn_name: fn_name.clone(),
-                        type_args: type_args
+                        type_args: types
                             .iter()
                             .map(type_to_key)
                             .collect::<Result<Vec<_>, _>>()?,
-                        const_args: const_args.clone(),
+                        const_args: consts.clone(),
                     };
                     if !self.seen.contains(&key) {
                         self.seen.insert(key.clone());
                         self.queue.push_back(InstRequest {
                             key,
                             span,
-                            concrete_types: type_args.clone(),
-                            concrete_consts: const_args.clone(),
+                            concrete_types: types,
+                            concrete_consts: consts,
                         });
                     }
                 }
@@ -2201,19 +2210,17 @@ impl ParseVisitorMut for MonoCtx {
 
         if let Expr::Struct {
             ident,
-            type_args,
-            const_args,
+            generic_args,
             fields,
             ..
         } = expr
-            && (!type_args.is_empty() || !const_args.is_empty())
+            && !generic_args.is_empty()
         {
             let struct_name = ident.to_string();
             let span = ident.span();
             if let Some(template) = self.struct_templates.get(&struct_name) {
                 let total_params = template.type_params.len() + template.const_params.len();
-                let total_args = type_args.len() + const_args.len();
-                if total_params != total_args {
+                if total_params != generic_args.len() {
                     return Err(crate::parse::Error::unsupported(
                         span,
                         format!(
@@ -2223,26 +2230,27 @@ impl ParseVisitorMut for MonoCtx {
                             total_params,
                             template.type_params.len(),
                             template.const_params.len(),
-                            total_args
+                            generic_args.len()
                         ),
                     ));
                 }
-                if type_args.iter().all(|ta| !contains_type_param(ta)) {
+                if generic_args_concrete(generic_args) {
+                    let (types, consts) = split_generic_args(generic_args);
                     let key = InstKey {
                         fn_name: struct_name.clone(),
-                        type_args: type_args
+                        type_args: types
                             .iter()
                             .map(type_to_key)
                             .collect::<Result<Vec<_>, _>>()?,
-                        const_args: const_args.clone(),
+                        const_args: consts.clone(),
                     };
                     if !self.struct_seen.contains(&key) {
                         self.struct_seen.insert(key.clone());
                         self.struct_queue.push_back(StructInstRequest {
                             key,
                             span,
-                            concrete_types: type_args.clone(),
-                            concrete_consts: const_args.clone(),
+                            concrete_types: types,
+                            concrete_consts: consts,
                         });
                     }
                 }
@@ -2265,6 +2273,24 @@ impl ParseVisitorMut for MonoCtx {
 // referencing a const generic parameter with a concrete literal (integer
 // or bool). Implemented as a [`ParseVisitorMut`].
 
+/// Bind every const-param slot in a merged generic-argument list to its
+/// concrete value from a stamped template's consts map: the macro-side
+/// mirror of the runtime's `sub_const_in_generic_arg`. `Type` elements
+/// are untouched here — the structural walker substitutes type params.
+/// A param with no consts-map entry stays symbolic; stamped bodies have
+/// every param bound (the leftover is an upstream bug), while shipped
+/// bodies never run this pass at all.
+fn sub_const_in_generic_args(args: &mut [GenericArg], consts: &BTreeMap<String, ConstValue>) {
+    for arg in args.iter_mut() {
+        if let GenericArg::Const { arg, .. } = arg
+            && let ConstArg::Param(name) = &*arg
+            && let Some(&value) = consts.get(name)
+        {
+            *arg = ConstArg::Value(value);
+        }
+    }
+}
+
 struct SubstituteVisitor<'a> {
     subst: &'a BTreeMap<String, Type>,
     consts: &'a BTreeMap<String, ConstValue>,
@@ -2283,16 +2309,27 @@ impl ParseVisitorMut for SubstituteVisitor<'_> {
         // monomorphization).
         if let Type::Struct {
             ident,
-            type_args,
-            const_args,
+            generic_args,
         } = ty
             && ident == "Self"
-            && type_args.is_empty()
-            && const_args.is_empty()
+            && generic_args.is_empty()
             && let Some(concrete) = self.subst.get("Self")
         {
             *ty = concrete.clone();
             return Ok(());
+        }
+        // Bind const-param slots inside struct turbofish (`Grid::<D>`
+        // with `D` a const param of the template being stamped): the
+        // structural walker below only reaches `Type` elements, and a
+        // const slot is not a `Type`. Binding here means the subsequent
+        // mangling (qself re-derivation, discovery's concreteness gate)
+        // sees concrete values, mirroring the runtime's
+        // `sub_const_in_generic_arg`.
+        if let Type::Struct {
+            generic_args: args, ..
+        } = ty
+        {
+            sub_const_in_generic_args(args, self.consts);
         }
         parse_visitor::walk_type(self, ty)
     }
@@ -2309,67 +2346,76 @@ impl ParseVisitorMut for SubstituteVisitor<'_> {
             *expr = parse_const_value_expr(value, ident.span());
             return Ok(());
         }
-        // Two extra rewrites that the default walker doesn't perform:
+        // Extra rewrites the default walker doesn't perform:
         //
         // * `T::method(...)` becomes `f32::method(...)` when `T` is in the substitution
-        //   map. The default `walk_expr` only descends into `type_args` and `params`;
-        //   the path itself is invisible to it. The method segment's own type args
-        //   (`Type::method::<X>(...)`) are substituted too (wgslrs-17.6): a generic
-        //   function template instantiated with `T = u32` whose body calls
-        //   `Type::method::<T>(...)` yields a concrete method call the method-turbofish
-        //   discovery enqueues.
+        //   map, and qself paths substitute structurally (see below). The path HEADS
+        //   are invisible to the walker; the argument lists' `Type` elements are not
+        //   (`walk_expr` reaches both segments), so type-param substitution inside them
+        //   rides the walker.
+        //
+        // * Const-param slots inside the argument lists are NOT `Type`s, so the walker
+        //   cannot bind them. `sub_const_in_generic_args` does it here, the macro-side
+        //   mirror of the runtime's `sub_const_in_generic_arg`: a `ConstArg::Param`
+        //   names a consts-map key and becomes its concrete value.
         //
         // * `T { fields }` becomes `f32 { fields }` for the same reason (the struct
         //   ident is just an `Ident`, not a `Type`).
         //
-        // QSelf paths (`<T>::method(...)`, `<[T; 4]>::CONSTANT`) carry the parsed
-        // qself type in `qself_ty`; when it contains type parameters, the *structure*
-        // is substituted and the mangled ident re-derived from it. Structure is
-        // never inferred from the mangled string — ordinary Rust identifiers can
-        // contain underscores, so a string component could be a real ident rather
-        // than a nested mangling.
+        // QSelf paths (`<T>::method(...)`, `<[T; 4]>::CONSTANT`) carry the
+        // parsed qself type in `qself_ty`; when it contains parameters, the
+        // *structure* is substituted and the mangled ident re-derived from
+        // it. Structure is never inferred from the mangled string —
+        // ordinary Rust identifiers can contain underscores, so a string
+        // component could be a real ident rather than a nested mangling.
         match expr {
-            Expr::FnCall {
-                path:
+            Expr::FnCall { path, .. } => {
+                match &mut *path {
+                    FnPath::Ident { generic_args, .. } => {
+                        sub_const_in_generic_args(generic_args, self.consts);
+                    }
                     FnPath::TypeMethod {
                         ty,
                         qself_ty,
-                        method_type_args,
+                        struct_args,
+                        method_args,
                         ..
-                    },
-                ..
-            } => {
-                if let Some(qty) = qself_ty {
-                    // QSelf path: substitute the retained structure and
-                    // re-derive the mangled ident. This runs
-                    // unconditionally — substituting and re-mangling a
-                    // concrete type is an identity, and *detecting*
-                    // whether a rewrite is needed is exactly what missed
-                    // const-generic array lengths (`<[u32; N]>::zero()`:
-                    // the length is an `Expr`, not a `TypeParam`).
-                    // Substitution covers both: type params via
-                    // `visit_type`, const params via `visit_expr` on
-                    // array lengths.
-                    substitute_type(qty, self.subst, self.consts);
-                    if let Ok(mangled) = mangle_type(qty) {
-                        *ty = Ident::new(&mangled, ty.span());
-                    }
-                } else if let Some(concrete) = self.subst.get(&ty.to_string()) {
-                    // Plain `T::method(...)`: flat lookup on the param name.
-                    *ty = type_to_ident(concrete, ty.span());
-                }
-                for arg in method_type_args.iter_mut() {
-                    if let Type::TypeParam { ident } = arg
-                        && let Some(concrete) = self.subst.get(&ident.to_string())
-                    {
-                        *arg = concrete.clone();
+                    } => {
+                        if let Some(qty) = qself_ty {
+                            // QSelf path: substitute the retained structure
+                            // and re-derive the mangled ident. This runs
+                            // unconditionally — substituting and
+                            // re-mangling a concrete type is an identity,
+                            // and *detecting* whether a rewrite is needed
+                            // is exactly what missed const-generic array
+                            // lengths (`<[u32; N]>::zero()`: the length is
+                            // an `Expr`, not a `TypeParam`). Substitution
+                            // covers both: type params via `visit_type`,
+                            // const params via `visit_expr` on array
+                            // lengths and const slots.
+                            substitute_type(qty, self.subst, self.consts);
+                            if let Ok(mangled) = mangle_type(qty) {
+                                *ty = Ident::new(&mangled, ty.span());
+                            }
+                        } else if let Some(concrete) = self.subst.get(&ty.to_string()) {
+                            // Plain `T::method(...)`: flat lookup on the
+                            // param name.
+                            *ty = type_to_ident(concrete, ty.span());
+                        }
+                        sub_const_in_generic_args(struct_args, self.consts);
+                        sub_const_in_generic_args(method_args, self.consts);
                     }
                 }
             }
-            Expr::Struct { ident, .. } => {
+            Expr::Struct {
+                ident,
+                generic_args,
+                ..
+            } => {
                 if let Some(concrete) = self.subst.get(&ident.to_string()) {
                     *ident = type_to_ident(concrete, ident.span());
                 }
+                sub_const_in_generic_args(generic_args, self.consts);
             }
             // `T::SLAB_SIZE` → `f32::SLAB_SIZE` (or `Self::SLAB_SIZE` →
             // `Wrapper_f32::SLAB_SIZE`) when the base type is in the
@@ -2587,64 +2633,90 @@ impl ParseVisitorMut for RewriteNamesVisitor<'_> {
     fn visit_type(&mut self, ty: &mut Type) -> Result<(), crate::parse::Error> {
         if let Type::Struct {
             ident,
-            type_args,
-            const_args,
+            generic_args,
             ..
         } = ty
-            && (!type_args.is_empty() || !const_args.is_empty())
+            && !generic_args.is_empty()
+            && !carries_const_param(generic_args)
             && self.struct_templates.contains_key(&ident.to_string())
         {
-            let mangled = mangle_name(&ident.to_string(), type_args, const_args)
+            let mangled = mangle_name(&ident.to_string(), generic_args)
                 .expect("mangle_name should not fail for concrete types");
             *ident = Ident::new(&mangled, ident.span());
-            type_args.clear();
-            const_args.clear();
+            generic_args.clear();
         }
         parse_visitor::walk_type(self, ty)
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), crate::parse::Error> {
+        // Resolver-owned calls carry a const-param argument: the runtime
+        // binds it from the entry point's consts map and composes the
+        // instance name from the resolved arguments, so this pass leaves
+        // the call untouched (a stamped body would already have the slot
+        // bound; only shipped entry-point bodies reach here symbolic).
+        let resolver_owned = match expr {
+            Expr::FnCall { path, .. } => match &*path {
+                FnPath::Ident { generic_args, .. } => carries_const_param(generic_args),
+                FnPath::TypeMethod {
+                    struct_args,
+                    method_args,
+                    ..
+                } => carries_const_param(struct_args) || carries_const_param(method_args),
+            },
+            Expr::Struct { generic_args, .. } => carries_const_param(generic_args),
+            _ => false,
+        };
         match expr {
-            Expr::FnCall {
-                path,
-                type_args,
-                const_args,
-                ..
-            } if !type_args.is_empty()
-                || !const_args.is_empty()
-                || matches!(
-                    &*path,
-                    FnPath::TypeMethod {
-                        method_type_args,
-                        method_const_args,
-                        ..
-                    } if !method_type_args.is_empty() || !method_const_args.is_empty()
-                ) =>
+            Expr::FnCall { path, .. }
+                if !resolver_owned
+                    && (match &*path {
+                        FnPath::Ident { generic_args, .. } => !generic_args.is_empty(),
+                        FnPath::TypeMethod {
+                            struct_args,
+                            method_args,
+                            ..
+                        } => !struct_args.is_empty() || !method_args.is_empty(),
+                    }) =>
             {
                 // First try fn-template name mangling (covers both
                 // free generic functions and `Type::method` calls
-                // where `Type::method` is a known template fn).
+                // where `Type::method` is a known template fn). The
+                // arguments that pair with the template's parameters
+                // ride on the path: the fn turbofish on an `Ident`
+                // path, the struct segment on a `TypeMethod` path.
                 let fn_name = match &*path {
-                    FnPath::Ident(id) => id.to_string(),
+                    FnPath::Ident { ident, .. } => ident.to_string(),
                     FnPath::TypeMethod { ty, method, .. } => {
                         mangle(&[&ty.to_string(), &method.to_string()])
                     }
                 };
                 if self.fn_templates.contains_key(&fn_name) {
-                    let mangled = mangle_name(&fn_name, type_args, const_args)
-                        .expect("mangle_name should not fail for concrete types");
-                    let span = match &*path {
-                        FnPath::Ident(id) => id.span(),
-                        FnPath::TypeMethod { ty, .. } => ty.span(),
+                    let (mangled, span) = match &*path {
+                        FnPath::Ident {
+                            ident,
+                            generic_args,
+                        } => (
+                            mangle_name(&fn_name, generic_args)
+                                .expect("mangle_name should not fail for concrete types"),
+                            ident.span(),
+                        ),
+                        FnPath::TypeMethod {
+                            ty, struct_args, ..
+                        } => (
+                            mangle_name(&fn_name, struct_args)
+                                .expect("mangle_name should not fail for concrete types"),
+                            ty.span(),
+                        ),
                     };
-                    *path = FnPath::Ident(Ident::new(&mangled, span));
-                    type_args.clear();
-                    const_args.clear();
+                    *path = FnPath::Ident {
+                        ident: Ident::new(&mangled, span),
+                        generic_args: Vec::new(),
+                    };
                 } else if let FnPath::TypeMethod {
                     ty,
                     method,
-                    method_type_args,
-                    method_const_args,
+                    struct_args,
+                    method_args,
                     ..
                 } = path
                 {
@@ -2653,12 +2725,10 @@ impl ParseVisitorMut for RewriteNamesVisitor<'_> {
                     // for instantiated generic-method calls on concrete self
                     // types (`Type::method::<T>(...)`).
                     let ty_name = ty.to_string();
-                    if self.struct_templates.contains_key(&ty_name)
-                        && (!type_args.is_empty() || !const_args.is_empty())
-                    {
-                        let mangled_struct = mangle_name(&ty_name, type_args, const_args)
+                    if self.struct_templates.contains_key(&ty_name) && !struct_args.is_empty() {
+                        let mangled_struct = mangle_name(&ty_name, struct_args)
                             .expect("mangle_name should not fail for concrete types");
-                        if !method_type_args.is_empty() || !method_const_args.is_empty() {
+                        if !method_args.is_empty() {
                             // `Struct::<f32>::method::<u32>(..)`: the
                             // instance name folds the struct instance and
                             // the method's own generic arguments, the same
@@ -2667,66 +2737,70 @@ impl ParseVisitorMut for RewriteNamesVisitor<'_> {
                             let mangled_fn = mangle_method_name(
                                 &mangled_struct,
                                 &method.to_string(),
-                                method_type_args,
-                                method_const_args,
+                                method_args,
                             )
                             .expect("mangle_type should not fail for concrete types");
                             // Clear the borrowed fields before the path is
-                            // replaced: the method's arg vecs live inside
+                            // replaced: both argument lists live inside
                             // the path.
                             let span = ty.span();
-                            method_type_args.clear();
-                            method_const_args.clear();
-                            *path = FnPath::Ident(Ident::new(&mangled_fn, span));
+                            struct_args.clear();
+                            method_args.clear();
+                            *path = FnPath::Ident {
+                                ident: Ident::new(&mangled_fn, span),
+                                generic_args: Vec::new(),
+                            };
                         } else {
                             let mangled_fn = mangle(&[&mangled_struct, &method.to_string()]);
                             let span = ty.span();
-                            *path = FnPath::Ident(Ident::new(&mangled_fn, span));
+                            struct_args.clear();
+                            *path = FnPath::Ident {
+                                ident: Ident::new(&mangled_fn, span),
+                                generic_args: Vec::new(),
+                            };
                         }
-                        type_args.clear();
-                        const_args.clear();
-                    } else if !method_type_args.is_empty() || !method_const_args.is_empty() {
+                    } else if !method_args.is_empty() {
                         // Generic method on a concrete self type,
                         // instantiated by discovery: rewrite only when the
                         // instantiation exists, so unknown heads fall
-                        // through untouched.
+                        // through untouched. The struct segment drops
+                        // unconditionally (parity with the pre-refactor
+                        // pass, which cleared the call-level args either
+                        // way) — before any path replacement, since both
+                        // argument lists borrow the path.
+                        struct_args.clear();
                         let head_mangled = crate::parse::builtin_wgsl_type_name(&ty_name)
                             .unwrap_or_else(|| ty_name.clone());
-                        let resolved = mangle_method_name(
-                            &head_mangled,
-                            &method.to_string(),
-                            method_type_args,
-                            method_const_args,
-                        );
-                        if let Ok(mangled_fn) = resolved {
-                            if self.reserved_names.contains(&mangled_fn) {
-                                // Clear the borrowed fields before the path
-                                // is replaced: the method's arg vecs live
-                                // inside the path.
-                                let span = ty.span();
-                                method_type_args.clear();
-                                method_const_args.clear();
-                                *path = FnPath::Ident(Ident::new(&mangled_fn, span));
-                            }
+                        let resolved =
+                            mangle_method_name(&head_mangled, &method.to_string(), method_args);
+                        if let Ok(mangled_fn) = resolved
+                            && self.reserved_names.contains(&mangled_fn)
+                        {
+                            // Clear the borrowed fields before the path
+                            // is replaced: the method's arg vecs live
+                            // inside the path.
+                            let span = ty.span();
+                            method_args.clear();
+                            *path = FnPath::Ident {
+                                ident: Ident::new(&mangled_fn, span),
+                                generic_args: Vec::new(),
+                            };
                         }
-                        type_args.clear();
-                        const_args.clear();
                     }
                 }
             }
             Expr::Struct {
                 ident,
-                type_args,
-                const_args,
+                generic_args,
                 ..
-            } if (!type_args.is_empty() || !const_args.is_empty())
+            } if !resolver_owned
+                && !generic_args.is_empty()
                 && self.struct_templates.contains_key(&ident.to_string()) =>
             {
-                let mangled = mangle_name(&ident.to_string(), type_args, const_args)
+                let mangled = mangle_name(&ident.to_string(), generic_args)
                     .expect("mangle_name should not fail for concrete types");
                 *ident = Ident::new(&mangled, ident.span());
-                type_args.clear();
-                const_args.clear();
+                generic_args.clear();
             }
             _ => {}
         }
@@ -2775,18 +2849,18 @@ impl CheckUnresolvedVisitor<'_> {
 
 impl ParseVisitorMut for CheckUnresolvedVisitor<'_> {
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), crate::parse::Error> {
-        if let Expr::FnCall {
-            path,
-            type_args,
-            const_args,
-            ..
-        } = expr
-            && type_args.is_empty()
-            && const_args.is_empty()
+        if let Expr::FnCall { path, .. } = expr
+            // A bare call has an empty argument list on its path: the fn
+            // turbofish on an `Ident` path, the struct segment on a
+            // `TypeMethod` path.
+            && (match &*path {
+                FnPath::Ident { generic_args, .. } => generic_args.is_empty(),
+                FnPath::TypeMethod { struct_args, .. } => struct_args.is_empty(),
+            })
         {
-            match path {
-                FnPath::Ident(id) => {
-                    let name = id.to_string();
+            match &*path {
+                FnPath::Ident { ident, .. } => {
+                    let name = ident.to_string();
                     if let Some(template) = self.templates.get(&name) {
                         // Build the expected turbofish args hint from the
                         // template's params. Type params appear as their names;
@@ -2795,7 +2869,7 @@ impl ParseVisitorMut for CheckUnresolvedVisitor<'_> {
                             template.type_params.iter().map(|p| p.to_string()).collect();
                         param_names.extend(template.const_params.iter().map(|p| p.to_string()));
                         return Err(crate::parse::Error::unsupported(
-                            id.span(),
+                            ident.span(),
                             format!(
                                 "calling generic function '{name}' requires generic arguments, \
                                  e.g., {name}::<{}>(...)",
@@ -2848,18 +2922,14 @@ impl ParseVisitorMut for CheckUnresolvedVisitor<'_> {
                 FnPath::TypeMethod {
                     ty,
                     method,
-                    method_type_args,
-                    method_const_args,
+                    struct_args,
+                    method_args,
                     ..
                 },
-            type_args,
-            const_args,
             ..
         } = expr
-            && type_args.is_empty()
-            && const_args.is_empty()
-            && method_type_args.is_empty()
-            && method_const_args.is_empty()
+            && struct_args.is_empty()
+            && method_args.is_empty()
             && self
                 .method_templates
                 .contains_key(&(ty.to_string(), method.to_string()))
@@ -3009,31 +3079,32 @@ struct CrossModuleVisitor<'a> {
 impl ParseVisitorMut for CrossModuleVisitor<'_> {
     fn visit_type(&mut self, ty: &mut Type) -> Result<(), crate::parse::Error> {
         // Cross-module generic struct usage: `OtherMod::Pair<f32>`.
-        // We detect a `Type::Struct` that has type args but is *not* a
+        // We detect a `Type::Struct` that has generic args but is *not* a
         // local struct template — it must come from an imported module.
+        // A const-param slot is resolver-owned: the macro can neither
+        // split nor ship it, so the reference is left symbolic and the
+        // runtime reports the unbindable slot loudly.
         if let Type::Struct {
             ident,
-            type_args,
-            const_args,
+            generic_args,
             ..
         } = ty
-            && (!type_args.is_empty() || !const_args.is_empty())
+            && !generic_args.is_empty()
+            && !carries_const_param(generic_args)
         {
             let struct_name = ident.to_string();
             if !self.local_struct_templates.contains_key(&struct_name) {
-                let mangled_type_args: Vec<String> = type_args
-                    .iter()
-                    .map(mangle_type)
-                    .collect::<Result<_, _>>()?;
+                let (types, consts) = split_generic_args(generic_args);
+                let mangled_type_args: Vec<String> =
+                    types.iter().map(mangle_type).collect::<Result<_, _>>()?;
                 let mangled_const_args: Vec<String> =
-                    const_args.iter().map(|&n| mangle_const_value(n)).collect();
-                let mangled_name = mangle_name(&struct_name, type_args, const_args)?;
-                let parse_type_args: Vec<Type> = type_args.clone();
-                let parse_const_args: Vec<ConstValue> = const_args.clone();
+                    consts.iter().map(|&n| mangle_const_value(n)).collect();
+                let mangled_name = mangle_name(&struct_name, generic_args)?;
+                let parse_type_args: Vec<Type> = types.clone();
+                let parse_const_args: Vec<ConstValue> = consts.clone();
 
                 *ident = Ident::new(&mangled_name, ident.span());
-                type_args.clear();
-                const_args.clear();
+                generic_args.clear();
 
                 if self.seen.insert(mangled_name) {
                     self.out.push(CrossModuleInstantiation {
@@ -3045,7 +3116,8 @@ impl ParseVisitorMut for CrossModuleVisitor<'_> {
                         const_args: parse_const_args,
                     });
                 }
-                // type_args has been cleared; nothing left to recurse into.
+                // The argument list has been cleared; nothing left to
+                // recurse into.
                 return Ok(());
             }
         }
@@ -3058,23 +3130,27 @@ impl ParseVisitorMut for CrossModuleVisitor<'_> {
                 FnPath::TypeMethod {
                     ty,
                     method,
-                    method_type_args,
-                    method_const_args,
+                    method_args,
                     ..
                 },
             ..
         } = expr
         {
-            self.method_args_guard(ty, method, method_type_args, method_const_args)?;
+            self.method_args_guard(ty, method, method_args)?;
         }
         match expr {
-            Expr::FnCall {
-                path,
-                type_args,
-                const_args,
-                params,
-                ..
-            } if !type_args.is_empty() || !const_args.is_empty() => {
+            // The call's own turbofish rides on the path: the fn turbofish
+            // on an `Ident` path, the struct segment on a `TypeMethod`
+            // path. Resolver-owned calls (a const-param slot anywhere on
+            // the path) are skipped: the runtime binds them or reports
+            // loudly.
+            Expr::FnCall { path, params, .. }
+                if !path_args_carry_const_param(&*path)
+                    && (match &*path {
+                        FnPath::Ident { generic_args, .. } => !generic_args.is_empty(),
+                        FnPath::TypeMethod { struct_args, .. } => !struct_args.is_empty(),
+                    }) =>
+            {
                 // First check for `OtherStruct::method(...)` calls where
                 // `OtherStruct` is a cross-module generic struct.
                 if let FnPath::TypeMethod { ty, method, .. } = &*path {
@@ -3083,20 +3159,24 @@ impl ParseVisitorMut for CrossModuleVisitor<'_> {
                     if !self.local_struct_templates.contains_key(&ty_name)
                         && !self.local_templates.contains_key(&combined)
                     {
-                        let mangled_type_args: Vec<String> = type_args
-                            .iter()
-                            .map(mangle_type)
-                            .collect::<Result<_, _>>()?;
+                        let call_args = match &*path {
+                            FnPath::Ident { generic_args, .. } => generic_args.clone(),
+                            FnPath::TypeMethod { struct_args, .. } => struct_args.clone(),
+                        };
+                        let (types, consts) = split_generic_args(&call_args);
+                        let mangled_type_args: Vec<String> =
+                            types.iter().map(mangle_type).collect::<Result<_, _>>()?;
                         let mangled_const_args: Vec<String> =
-                            const_args.iter().map(|&n| mangle_const_value(n)).collect();
-                        let parse_type_args: Vec<Type> = type_args.clone();
-                        let parse_const_args: Vec<ConstValue> = const_args.clone();
-                        let mangled_struct = mangle_name(&ty_name, type_args, const_args)?;
+                            consts.iter().map(|&n| mangle_const_value(n)).collect();
+                        let parse_type_args: Vec<Type> = types.clone();
+                        let parse_const_args: Vec<ConstValue> = consts.clone();
+                        let mangled_struct = mangle_name(&ty_name, &call_args)?;
                         let mangled_fn = mangle(&[&mangled_struct, &method.to_string()]);
                         let span = ty.span();
-                        *path = FnPath::Ident(Ident::new(&mangled_fn, span));
-                        type_args.clear();
-                        const_args.clear();
+                        *path = FnPath::Ident {
+                            ident: Ident::new(&mangled_fn, span),
+                            generic_args: vec![],
+                        };
 
                         if self.seen.insert(mangled_struct) {
                             self.out.push(CrossModuleInstantiation {
@@ -3113,11 +3193,16 @@ impl ParseVisitorMut for CrossModuleVisitor<'_> {
 
                 // Now handle cross-module free function templates. After
                 // the `TypeMethod` path above, the path may have been
-                // rewritten to an `Ident`; double-check `type_args` still
-                // has entries before continuing.
-                if !type_args.is_empty() || !const_args.is_empty() {
+                // rewritten to an `Ident` (whose argument list is empty);
+                // re-read the call's arguments from the path before
+                // continuing.
+                let call_args = match &*path {
+                    FnPath::Ident { generic_args, .. } => generic_args.clone(),
+                    FnPath::TypeMethod { struct_args, .. } => struct_args.clone(),
+                };
+                if !call_args.is_empty() {
                     let fn_name = match &*path {
-                        FnPath::Ident(id) => id.to_string(),
+                        FnPath::Ident { ident, .. } => ident.to_string(),
                         FnPath::TypeMethod { ty, method, .. } => {
                             mangle(&[&ty.to_string(), &method.to_string()])
                         }
@@ -3125,7 +3210,7 @@ impl ParseVisitorMut for CrossModuleVisitor<'_> {
                     if !self.local_templates.contains_key(&fn_name) {
                         if self.import_paths.is_empty() {
                             let span = match &*path {
-                                FnPath::Ident(id) => id.span(),
+                                FnPath::Ident { ident, .. } => ident.span(),
                                 FnPath::TypeMethod { ty, .. } => ty.span(),
                             };
                             return Err(crate::parse::Error::unsupported(
@@ -3138,23 +3223,25 @@ impl ParseVisitorMut for CrossModuleVisitor<'_> {
                             ));
                         }
 
-                        let mangled_type_args: Vec<String> = type_args
+                        let (types, consts) = split_generic_args(&call_args);
+                        let mangled_type_args: Vec<String> = types
                             .iter()
                             .map(mangle_type)
                             .collect::<Result<Vec<_>, _>>()?;
                         let mangled_const_args: Vec<String> =
-                            const_args.iter().map(|&n| mangle_const_value(n)).collect();
-                        let parse_type_args: Vec<Type> = type_args.clone();
-                        let parse_const_args: Vec<ConstValue> = const_args.clone();
-                        let mangled_name = mangle_name(&fn_name, type_args, const_args)?;
+                            consts.iter().map(|&n| mangle_const_value(n)).collect();
+                        let parse_type_args: Vec<Type> = types.clone();
+                        let parse_const_args: Vec<ConstValue> = consts.clone();
+                        let mangled_name = mangle_name(&fn_name, &call_args)?;
 
                         let span = match &*path {
-                            FnPath::Ident(id) => id.span(),
+                            FnPath::Ident { ident, .. } => ident.span(),
                             FnPath::TypeMethod { ty, .. } => ty.span(),
                         };
-                        *path = FnPath::Ident(Ident::new(&mangled_name, span));
-                        type_args.clear();
-                        const_args.clear();
+                        *path = FnPath::Ident {
+                            ident: Ident::new(&mangled_name, span),
+                            generic_args: vec![],
+                        };
 
                         if self.seen.insert(mangled_name) {
                             self.out.push(CrossModuleInstantiation {
@@ -3177,26 +3264,23 @@ impl ParseVisitorMut for CrossModuleVisitor<'_> {
             }
             Expr::Struct {
                 ident,
-                type_args,
-                const_args,
+                generic_args,
                 fields,
                 ..
-            } if !type_args.is_empty() || !const_args.is_empty() => {
+            } if !generic_args.is_empty() && !carries_const_param(generic_args) => {
                 let struct_name = ident.to_string();
                 if !self.local_struct_templates.contains_key(&struct_name) {
-                    let mangled_type_args: Vec<String> = type_args
-                        .iter()
-                        .map(mangle_type)
-                        .collect::<Result<_, _>>()?;
+                    let (types, consts) = split_generic_args(generic_args);
+                    let mangled_type_args: Vec<String> =
+                        types.iter().map(mangle_type).collect::<Result<_, _>>()?;
                     let mangled_const_args: Vec<String> =
-                        const_args.iter().map(|&n| mangle_const_value(n)).collect();
-                    let parse_type_args: Vec<Type> = type_args.clone();
-                    let parse_const_args: Vec<ConstValue> = const_args.clone();
-                    let mangled_name = mangle_name(&struct_name, type_args, const_args)?;
+                        consts.iter().map(|&n| mangle_const_value(n)).collect();
+                    let parse_type_args: Vec<Type> = types.clone();
+                    let parse_const_args: Vec<ConstValue> = consts.clone();
+                    let mangled_name = mangle_name(&struct_name, generic_args)?;
 
                     *ident = Ident::new(&mangled_name, ident.span());
-                    type_args.clear();
-                    const_args.clear();
+                    generic_args.clear();
 
                     if self.seen.insert(mangled_name) {
                         self.out.push(CrossModuleInstantiation {
@@ -3216,47 +3300,46 @@ impl ParseVisitorMut for CrossModuleVisitor<'_> {
             }
             // Cross-module generic struct *method* call through a
             // qualified-self path: `<Id<f32>>::new(...)`. The turbofish
-            // arm above is gated on `type_args`, which QSelf calls never
-            // carry (their arguments live in the retained qself type),
-            // so without this arm the struct instantiation the call
-            // depends on was never recorded (wgsl-rs#240 family).
+            // arm above is gated on the path's own argument list, which
+            // QSelf calls never carry (their arguments live in the
+            // retained qself type), so without this arm the struct
+            // instantiation the call depends on was never recorded
+            // (wgsl-rs#240 family).
             Expr::FnCall {
                 path:
                     FnPath::TypeMethod {
-                        ty,
+                        ty: _,
                         qself_ty: Some(qty),
+                        struct_args,
                         ..
                     },
-                type_args,
-                const_args,
                 ..
-            } if type_args.is_empty() && const_args.is_empty() => {
+            } if struct_args.is_empty() => {
                 if let Type::Struct {
                     ident,
-                    type_args,
-                    const_args,
+                    generic_args,
                     ..
                 } = qty.as_ref()
-                    && (!type_args.is_empty() || !const_args.is_empty())
+                    && !generic_args.is_empty()
                     && !contains_type_param(qty)
+                    && !carries_const_param(generic_args)
                     && !self.local_struct_templates.contains_key(&ident.to_string())
                 {
                     let struct_name = ident.to_string();
-                    let mangled_name = mangle_name(&struct_name, type_args, const_args)?;
+                    let mangled_name = mangle_name(&struct_name, generic_args)?;
                     if self.seen.insert(mangled_name) {
-                        let mangled_type_args: Vec<String> = type_args
-                            .iter()
-                            .map(mangle_type)
-                            .collect::<Result<_, _>>()?;
+                        let (types, consts) = split_generic_args(generic_args);
+                        let mangled_type_args: Vec<String> =
+                            types.iter().map(mangle_type).collect::<Result<_, _>>()?;
                         let mangled_const_args: Vec<String> =
-                            const_args.iter().map(|&n| mangle_const_value(n)).collect();
+                            consts.iter().map(|&n| mangle_const_value(n)).collect();
                         self.out.push(CrossModuleInstantiation {
                             import_paths: self.import_paths.to_vec(),
                             fn_name: struct_name,
                             mangled_type_args,
-                            type_args: type_args.clone(),
+                            type_args: types,
                             mangled_const_args,
-                            const_args: const_args.clone(),
+                            const_args: consts,
                         });
                     }
                 }
@@ -3277,30 +3360,29 @@ impl ParseVisitorMut for CrossModuleVisitor<'_> {
             } => {
                 if let Type::Struct {
                     ident,
-                    type_args,
-                    const_args,
+                    generic_args,
                     ..
                 } = qty.as_ref()
-                    && (!type_args.is_empty() || !const_args.is_empty())
+                    && !generic_args.is_empty()
                     && !contains_type_param(qty)
+                    && !carries_const_param(generic_args)
                     && !self.local_struct_templates.contains_key(&ident.to_string())
                 {
                     let struct_name = ident.to_string();
-                    let mangled_name = mangle_name(&struct_name, type_args, const_args)?;
+                    let mangled_name = mangle_name(&struct_name, generic_args)?;
                     if self.seen.insert(mangled_name) {
-                        let mangled_type_args: Vec<String> = type_args
-                            .iter()
-                            .map(mangle_type)
-                            .collect::<Result<_, _>>()?;
+                        let (types, consts) = split_generic_args(generic_args);
+                        let mangled_type_args: Vec<String> =
+                            types.iter().map(mangle_type).collect::<Result<_, _>>()?;
                         let mangled_const_args: Vec<String> =
-                            const_args.iter().map(|&n| mangle_const_value(n)).collect();
+                            consts.iter().map(|&n| mangle_const_value(n)).collect();
                         self.out.push(CrossModuleInstantiation {
                             import_paths: self.import_paths.to_vec(),
                             fn_name: struct_name,
                             mangled_type_args,
-                            type_args: type_args.clone(),
+                            type_args: types,
                             mangled_const_args,
-                            const_args: const_args.clone(),
+                            const_args: consts,
                         });
                     }
                 }
@@ -3322,10 +3404,9 @@ impl<'a> CrossModuleVisitor<'a> {
         &self,
         ty: &syn::Ident,
         method: &syn::Ident,
-        method_type_args: &[Type],
-        method_const_args: &[ConstValue],
+        method_args: &[GenericArg],
     ) -> Result<(), crate::parse::Error> {
-        if method_type_args.is_empty() && method_const_args.is_empty() {
+        if method_args.is_empty() {
             return Ok(());
         }
         let head = ty.to_string();
@@ -3392,38 +3473,30 @@ struct ScanDepsVisitor<'a> {
 
 impl ParseVisitorMut for ScanDepsVisitor<'_> {
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), crate::parse::Error> {
-        if let Expr::FnCall {
-            path,
-            type_args,
-            const_args,
-            params,
-            ..
-        } = expr
-            && !type_args.is_empty()
+        // Only `FnPath::Ident` calls are template-to-template
+        // dependencies; `TypeMethod` paths are handled by the
+        // monomorphizer's struct-method machinery.
+        if let Expr::FnCall { path, params, .. } = expr
+            && let FnPath::Ident {
+                ident,
+                generic_args,
+            } = &*path
+            && !generic_args.is_empty()
         {
-            // Only `FnPath::Ident(...)` calls are template-to-template
-            // dependencies; `TypeMethod` paths are handled by the
-            // monomorphizer's struct-method machinery.
-            let fn_name = match path {
-                FnPath::Ident(id) => id.to_string(),
-                FnPath::TypeMethod { .. } => String::new(),
-            };
-            if !fn_name.is_empty() && self.templates.contains_key(&fn_name) {
-                let span = match path {
-                    FnPath::Ident(id) => id.span(),
-                    FnPath::TypeMethod { ty, .. } => ty.span(),
-                };
+            let fn_name = ident.to_string();
+            if self.templates.contains_key(&fn_name) {
+                let span = ident.span();
 
                 // Dep calls must be const-free on both sides: the call's
-                // const args are not carried to IR (nor mapped at
-                // runtime — they would be silently discarded, baking
-                // different consts into the provider's macro-time
-                // instance than the runtime one), and a const-generic
-                // callee has no runtime const-param mapping to
-                // substitute from. Either shape would assemble
-                // silently-wrong WGSL, so both are fenced loudly here,
-                // at record time.
-                if !const_args.is_empty() {
+                // const arguments have no slot in the dependency record
+                // (nor a runtime const-param mapping — recording the dep
+                // would silently discard them, baking different consts
+                // into the provider's macro-time instance than the
+                // runtime one), and a const-generic callee has no
+                // runtime const-param mapping to substitute from.
+                // Either shape would assemble silently-wrong WGSL, so
+                // both are fenced loudly here, at record time.
+                if generic_args.iter().any(|arg| arg.as_const().is_some()) {
                     return Err(crate::parse::Error::unsupported(
                         span,
                         format!(
@@ -3448,12 +3521,12 @@ impl ParseVisitorMut for ScanDepsVisitor<'_> {
                     ));
                 }
 
-                // Build the type param mapping: each callee type_arg must
+                // Build the type param mapping: each callee argument must
                 // be a `Type::TypeParam` whose name appears in
                 // `caller_params`.
-                let mut mapping = Vec::with_capacity(type_args.len());
-                for ta in type_args.iter() {
-                    let Type::TypeParam { ident } = ta else {
+                let mut mapping = Vec::with_capacity(generic_args.len());
+                for arg in generic_args.iter() {
+                    let GenericArg::Type(Type::TypeParam { ident }) = arg else {
                         return Err(crate::parse::Error::unsupported(
                             span,
                             format!(
@@ -3591,28 +3664,150 @@ fn mangle_const_value(value: ConstValue) -> String {
     }
 }
 
-/// Mangle a generic instantiation name. The result is
-/// `mangle(&[base, &arg1_mangled, &arg2_mangled, ...])`. Each
-/// `argN_mangled` is itself the output of [`mangle_type`] and is treated
-/// here as a single opaque component (the outer [`mangle`] will re-escape
-/// any internal underscores).
-fn mangle_name(
-    base: &str,
-    type_args: &[Type],
-    const_args: &[ConstValue],
-) -> Result<String, crate::parse::Error> {
-    let mangled_args: Vec<String> = type_args
+/// Split a merged generic-argument list into its type and const halves,
+/// preserving each half's positional order. The kind of every element is
+/// fixed at parse (a type never lands in `consts`, and a concrete value
+/// never lands in `types`), so the split is lossless. Callers gate on
+/// [`generic_args_concrete`] or [`carries_const_param`] first: a
+/// `ConstArg::Param` slot has no concrete spelling and is owned by the
+/// runtime resolver, so reaching it here is an invariant violation.
+fn split_generic_args(args: &[GenericArg]) -> (Vec<Type>, Vec<ConstValue>) {
+    let mut types = Vec::with_capacity(args.len());
+    let mut consts = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg {
+            GenericArg::Type(ty) => types.push(ty.clone()),
+            GenericArg::Const {
+                arg: ConstArg::Value(value),
+                ..
+            } => consts.push(*value),
+            GenericArg::Const {
+                arg: ConstArg::Param(name),
+                ..
+            } => unreachable!("const-param slot '{name}' is resolver-owned and was gated"),
+        }
+    }
+    (types, consts)
+}
+
+/// Rebuild a merged generic-argument list from its parallel halves,
+/// types first, then consts. The inverse of [`split_generic_args`]: the
+/// request machinery keeps parallel buckets (template params pair with
+/// the declared `type_params` / `const_params` lists by bucket), while
+/// the manglers take one merged list. Reconstructed const slots carry a
+/// call-site span: the original argument spans were consumed by the
+/// split and only error diagnostics at parse time need them.
+fn merge_generic_args(types: &[Type], consts: &[ConstValue]) -> Vec<GenericArg> {
+    types
         .iter()
-        .map(mangle_type)
-        .collect::<Result<_, _>>()?;
-    let mangled_consts: Vec<String> = const_args.iter().map(|&n| mangle_const_value(n)).collect();
-    let mut components: Vec<String> =
-        Vec::with_capacity(1 + mangled_args.len() + mangled_consts.len());
+        .cloned()
+        .map(GenericArg::Type)
+        .chain(consts.iter().map(|&value| GenericArg::Const {
+            arg: ConstArg::Value(value),
+            span: Span::call_site(),
+        }))
+        .collect()
+}
+
+/// Whether every slot of a merged generic-argument list is concrete:
+/// type elements contain no `TypeParam` anywhere, and const elements are
+/// concrete values. A `ConstArg::Param` slot makes the whole list
+/// non-concrete: it is a placeholder the runtime binds from the entry
+/// point's consts map, so the macro can neither key it nor stamp an
+/// instance from it.
+fn generic_args_concrete(args: &[GenericArg]) -> bool {
+    args.iter().all(|arg| match arg {
+        GenericArg::Type(ty) => !contains_type_param(ty),
+        GenericArg::Const {
+            arg: ConstArg::Value(_),
+            ..
+        } => true,
+        GenericArg::Const {
+            arg: ConstArg::Param(_),
+            ..
+        } => false,
+    })
+}
+
+/// Whether any slot in a merged generic-argument list is a const-param
+/// reference. Such calls are resolver-owned: the runtime binds the slot
+/// from the entry point's consts map and composes the instance name from
+/// the resolved arguments, so every macro pass must leave the call (or
+/// struct reference) untouched rather than enqueueing, mangling, or
+/// rewriting it.
+fn carries_const_param(args: &[GenericArg]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            arg,
+            GenericArg::Const {
+                arg: ConstArg::Param(_),
+                ..
+            }
+        )
+    })
+}
+
+/// Whether any argument list on a call path carries a const-param
+/// reference: the fn turbofish on an `Ident` path, or either segment of a
+/// `TypeMethod` path.
+fn path_args_carry_const_param(path: &FnPath) -> bool {
+    match path {
+        FnPath::Ident { generic_args, .. } => carries_const_param(generic_args),
+        FnPath::TypeMethod {
+            struct_args,
+            method_args,
+            ..
+        } => carries_const_param(struct_args) || carries_const_param(method_args),
+    }
+}
+
+/// Mangle a turbofish argument.
+fn mangle_generic_arg(arg: &GenericArg) -> Result<String, crate::parse::Error> {
+    match arg {
+        GenericArg::Type(ty) => mangle_type(ty),
+        GenericArg::Const {
+            arg: ConstArg::Value(v),
+            ..
+        } => Ok(mangle_const_value(*v)),
+        GenericArg::Const {
+            arg: ConstArg::Param(p),
+            ..
+        } => Ok(p.clone()),
+    }
+}
+
+/// Spell a merged generic-argument list as mangle components, type
+/// elements first, then const elements. The bucket order (not the
+/// written order) is load-bearing: template parameters pair with the
+/// declared `type_params` / `const_params` lists by bucket, and the
+/// runtime's instance-name composition (`build_instance_items` in the
+/// runtime crate) spells the same order from its parallel type/const
+/// vectors, so macro-time and runtime-time names stay byte-identical.
+fn mangle_generic_args(args: &[GenericArg]) -> Result<Vec<String>, crate::parse::Error> {
+    let mut components = Vec::with_capacity(args.len());
+    for arg in args {
+        if matches!(arg, GenericArg::Type(_)) {
+            components.push(mangle_generic_arg(arg)?);
+        }
+    }
+    for arg in args {
+        if !matches!(arg, GenericArg::Type(_)) {
+            components.push(mangle_generic_arg(arg)?);
+        }
+    }
+    Ok(components)
+}
+
+/// Mangle a generic instantiation name. The result is
+/// `mangle(&[base, arg components…])`, with the argument components
+/// spelled by [`mangle_generic_args`] (types first, then consts). Each
+/// component is treated as a single opaque element (the outer [`mangle`]
+/// re-escapes any internal underscores).
+fn mangle_name(base: &str, generic_args: &[GenericArg]) -> Result<String, crate::parse::Error> {
+    let mangled_args = mangle_generic_args(generic_args)?;
+    let mut components: Vec<String> = Vec::with_capacity(1 + mangled_args.len());
     components.push(base.to_string());
     for s in &mangled_args {
-        components.push(s.clone());
-    }
-    for s in &mangled_consts {
         components.push(s.clone());
     }
     let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
@@ -3620,29 +3815,25 @@ fn mangle_name(
 }
 
 /// Mangle a generic-method instantiation name:
-/// `mangle([self_type, method, arg1_mangled, arg2_mangled, ...])`. The
+/// `mangle([self_type, method, arg components…])`. The
 /// `[self_type, method]` prefix mirrors how non-generic impl methods are
 /// mangled (`mangle(&[instance_type, method])`), with the method's own
-/// generic arguments appended as opaque components — the same components
-/// [`mangle_name`] would treat `base` as if called with
-/// `base = mangle(&[self_type, method])`. Sharing this helper between
-/// [`MonoCtx::instantiate_method`] (generated definitions) and
-/// [`RewriteNamesVisitor`] (rewritten call sites) is what keeps the two
-/// names identical.
+/// generic arguments appended as opaque components spelled by
+/// [`mangle_generic_args`] (types first, then consts). Sharing this
+/// helper between [`MonoCtx::instantiate_method`] (generated
+/// definitions) and [`RewriteNamesVisitor`] (rewritten call sites) is
+/// what keeps the two names identical.
 fn mangle_method_name(
     mangled_self: &str,
     method: &str,
-    type_args: &[Type],
-    const_args: &[ConstValue],
+    method_args: &[GenericArg],
 ) -> Result<String, crate::parse::Error> {
-    let mut components: Vec<String> = Vec::with_capacity(2 + type_args.len() + const_args.len());
+    let mangled_args = mangle_generic_args(method_args)?;
+    let mut components: Vec<String> = Vec::with_capacity(2 + mangled_args.len());
     components.push(mangled_self.to_string());
     components.push(method.to_string());
-    for ty in type_args {
-        components.push(mangle_type(ty)?);
-    }
-    for value in const_args {
-        components.push(mangle_const_value(*value));
+    for s in &mangled_args {
+        components.push(s.clone());
     }
     let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
     Ok(mangle(&str_components))
@@ -3663,27 +3854,17 @@ pub(crate) fn mangle_type(ty: &Type) -> Result<String, crate::parse::Error> {
         Type::Matrix { columns, rows, .. } => format!("mat{}x{}f", columns, rows),
         Type::Struct {
             ident,
-            type_args,
-            const_args,
+            generic_args,
             ..
         } => {
-            if type_args.is_empty() && const_args.is_empty() {
+            if generic_args.is_empty() {
                 ident.to_string()
             } else {
-                let mangled_args: Vec<String> = type_args
-                    .iter()
-                    .map(mangle_type)
-                    .collect::<Result<_, _>>()?;
-                let mangled_consts: Vec<String> =
-                    const_args.iter().map(|&n| mangle_const_value(n)).collect();
+                let mangled_args = mangle_generic_args(generic_args)?;
                 let ident_str = ident.to_string();
-                let mut components: Vec<String> =
-                    Vec::with_capacity(1 + mangled_args.len() + mangled_consts.len());
+                let mut components: Vec<String> = Vec::with_capacity(1 + mangled_args.len());
                 components.push(ident_str);
                 for s in &mangled_args {
-                    components.push(s.clone());
-                }
-                for s in &mangled_consts {
                     components.push(s.clone());
                 }
                 let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
@@ -3780,38 +3961,12 @@ fn type_to_key(ty: &Type) -> Result<TypeKey, crate::parse::Error> {
             Box::new(TypeKey::Scalar(scalar_ty.wgsl_name().to_string())),
         ),
         Type::Matrix { columns, rows, .. } => TypeKey::Matrix(*columns, *rows),
-        Type::Struct {
-            ident,
-            type_args,
-            const_args,
-            ..
-        } => {
-            if type_args.is_empty() && const_args.is_empty() {
-                TypeKey::Struct(ident.to_string())
-            } else {
-                // For generic struct instantiations, include the mangled name
-                // so different instantiations get different keys. Include
-                // const args too so `Grid::<4>` and `Grid::<8>` differ.
-                let mangled_args: Vec<String> = type_args
-                    .iter()
-                    .map(mangle_type)
-                    .collect::<Result<_, _>>()?;
-                let mangled_consts: Vec<String> =
-                    const_args.iter().map(|&n| mangle_const_value(n)).collect();
-                let ident_str = ident.to_string();
-                let mut components: Vec<String> =
-                    Vec::with_capacity(1 + mangled_args.len() + mangled_consts.len());
-                components.push(ident_str);
-                for s in &mangled_args {
-                    components.push(s.clone());
-                }
-                for s in &mangled_consts {
-                    components.push(s.clone());
-                }
-                let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
-                TypeKey::Struct(mangle(&str_components))
-            }
-        }
+        // For generic struct instantiations, the key includes the mangled
+        // name so different instantiations get different keys — including
+        // const slots, so `Grid::<4>` and `Grid::<8>` differ. The
+        // composition is exactly [`mangle_type`]'s struct spelling, so
+        // keying through it keeps keys and mangled names in lockstep.
+        Type::Struct { .. } => TypeKey::Struct(mangle_type(ty)?),
         Type::Array { elem, len, .. } => {
             TypeKey::Array(Box::new(type_to_key(elem)?), len_to_string(len))
         }
@@ -3863,7 +4018,10 @@ pub(crate) fn contains_type_param(ty: &Type) -> bool {
         | Type::Ptr { elem, .. }
         | Type::Phantom { elem, .. } => contains_type_param(elem),
         Type::AssocType { ty, .. } => contains_type_param(ty),
-        Type::Struct { type_args, .. } => type_args.iter().any(contains_type_param),
+        Type::Struct { generic_args, .. } => generic_args
+            .iter()
+            .filter_map(GenericArg::as_type)
+            .any(contains_type_param),
         Type::ResourcePack { .. } => false,
         Type::Scalar { .. }
         | Type::Vector { .. }
@@ -3916,15 +4074,22 @@ fn build_assoc_type_index(module: &ItemMod) -> BTreeMap<(String, String), Type> 
 fn type_name_for_assoc(ty: &Type) -> Option<String> {
     match ty {
         Type::Struct {
-            ident, type_args, ..
+            ident,
+            generic_args,
+            ..
         } => {
-            if type_args.is_empty() {
+            if generic_args.is_empty() {
                 Some(ident.to_string())
             } else {
-                // Mangled generic struct name (e.g. Something_f32)
+                // Mangled generic struct name (e.g. Something_f32). Only
+                // `Type` elements carry nested names; const slots have no
+                // nested types to key (they spell through their own value
+                // mangling at the sites that compose full names).
                 let mut components = vec![ident.to_string()];
-                for ta in type_args {
-                    components.push(type_name_for_assoc(ta)?);
+                for arg in generic_args {
+                    if let GenericArg::Type(ta) = arg {
+                        components.push(type_name_for_assoc(ta)?);
+                    }
                 }
                 let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
                 Some(mangle(&str_components))
@@ -4092,9 +4257,11 @@ fn resolve_assoc_type(ty: &mut Type, index: &BTreeMap<(String, String), Type>) -
                 return true;
             }
         }
-        Type::Struct { type_args, .. } => {
-            for ta in type_args.iter_mut() {
-                if resolve_assoc_type(ta, index) {
+        Type::Struct { generic_args, .. } => {
+            for arg in generic_args.iter_mut() {
+                if let GenericArg::Type(ta) = arg
+                    && resolve_assoc_type(ta, index)
+                {
                     changed = true;
                 }
             }
@@ -4286,9 +4453,11 @@ fn resolve_assoc_in_expr(expr: &mut Expr, index: &BTreeMap<(String, String), Typ
                 changed = true;
             }
         }
-        Expr::Struct { type_args, .. } => {
-            for ta in type_args.iter_mut() {
-                if resolve_assoc_type(ta, index) {
+        Expr::Struct { generic_args, .. } => {
+            for arg in generic_args.iter_mut() {
+                if let GenericArg::Type(ta) = arg
+                    && resolve_assoc_type(ta, index)
+                {
                     changed = true;
                 }
             }
@@ -4789,7 +4958,7 @@ mod test {
         };
         let err = mono_err(input);
         assert!(
-            err.contains("inside a template body is not yet supported"),
+            err.contains("requires every method-level generic argument to be one of the enclosing"),
             "Expected the shipped-template fence, got: {err}"
         );
         assert!(
@@ -4822,8 +4991,12 @@ mod test {
         };
         let err = mono_err(input);
         assert!(
-            err.contains("inside a template body is not yet supported"),
+            err.contains("Mixing concrete and parameter arguments is not yet expressible"),
             "Expected the shipped-template fence for unmapped args, got: {err}"
+        );
+        assert!(
+            err.contains("'Counter::mix'"),
+            "Expected the fence to name the offending method, got: {err}"
         );
     }
 

@@ -50,6 +50,7 @@
 use std::collections::HashMap;
 
 use crate::{
+    GenericArg,
     mangle::mangle,
     types::{
         AddressSpace, BinOp, Block, CaseSelector, CompoundOp, ElseBranch, Expr, FnPath, ForLoop,
@@ -418,7 +419,7 @@ impl TypeEnv {
             Expr::Paren(inner) => self.infer(inner),
             Expr::Cast { ty, .. } => Some((**ty).clone()),
             Expr::FieldAccess { base, field } => match self.infer(base)? {
-                Type::Struct { name, type_args } => self.field_ty(&name, &type_args, field),
+                Type::Struct { name, generic_args } => self.field_ty(&name, &generic_args, field),
                 // Plain component access on a vector (`v.x`): the
                 // Rust-side vector types expose single-component
                 // x/y/z/w/r/g/b/a fields and a plain field access
@@ -537,14 +538,14 @@ impl TypeEnv {
                 len: (**len).clone(),
             }),
             // Struct constructors yield the constructed struct type
-            // (with the constructor's own type arguments).
+            // (with the constructor's own generic arguments).
             Expr::Struct {
                 name,
-                type_args,
+                generic_args,
                 fields: _,
             } => Some(Type::Struct {
                 name: name.clone(),
-                type_args: type_args.clone(),
+                generic_args: generic_args.clone(),
             }),
             // Same-type builtin value groups yield their first value
             // argument's type; user functions yield their declared
@@ -612,21 +613,26 @@ impl TypeEnv {
     /// struct-segment turbofish on a `TypeMethod` call). Vector
     /// constructors built with an explicit `vecN<T>` type argument carry
     /// it in these arguments.
-    fn call_type_args<'p>(&self, path: &'p FnPath) -> &'p [Type] {
+    fn call_generic_args<'p>(&self, path: &'p FnPath) -> Vec<&'p GenericArg> {
         match path {
-            FnPath::Ident { type_args, .. } | FnPath::TypeMethod { type_args, .. } => type_args,
+            FnPath::Ident { generic_args, .. } => generic_args.iter().collect(),
+            FnPath::TypeMethod {
+                struct_args,
+                method_args,
+                ..
+            } => struct_args.iter().chain(method_args.iter()).collect(),
         }
     }
 
     /// `vec_ctor_shape` over the path's owned type arguments.
     fn vec_ctor_shape_from(&self, path: &FnPath, callee: &str) -> Option<(u8, ScalarType)> {
-        vec_ctor_shape(callee, self.call_type_args(path))
+        vec_ctor_shape(callee, self.call_generic_args(path).as_slice())
     }
 
     /// Resolve the declared type of `field` on struct `name`,
-    /// substituting the struct's type parameters positionally from
-    /// `type_args`.
-    fn field_ty(&self, name: &str, type_args: &[Type], field: &str) -> Option<Type> {
+    /// substituting the struct's type parameters positionally from the
+    /// `Type` elements of `generic_args`.
+    fn field_ty(&self, name: &str, generic_args: &[GenericArg], field: &str) -> Option<Type> {
         let def = self.structs.get(name)?;
         let mut ty = def
             .fields
@@ -634,7 +640,7 @@ impl TypeEnv {
             .find(|(field_name, _)| field_name == field)?
             .1
             .clone();
-        substitute_params(&mut ty, &def.type_params, type_args);
+        substitute_params(&mut ty, &def.type_params, generic_args);
         Some(ty)
     }
 }
@@ -969,8 +975,17 @@ impl SuffixPass {
             FnPath::Ident { name, .. } => name.clone(),
             FnPath::TypeMethod { ty, method, .. } => mangle(&[ty, method]),
         };
-        let type_args = match path {
-            FnPath::Ident { type_args, .. } | FnPath::TypeMethod { type_args, .. } => type_args,
+        let mut all_generic_args = vec![];
+        match path {
+            FnPath::Ident { generic_args, .. } => all_generic_args.extend(generic_args.iter()),
+            FnPath::TypeMethod {
+                struct_args,
+                method_args,
+                ..
+            } => {
+                all_generic_args.extend(struct_args.iter());
+                all_generic_args.extend(method_args.iter());
+            }
         };
         if let Some(sig) = self.env.fn_sigs.get(&callee).cloned() {
             for (i, arg) in params.iter_mut().enumerate() {
@@ -978,7 +993,7 @@ impl SuffixPass {
             }
             return;
         }
-        if let Some(elem_ty) = vec_ctor_elem(&callee, type_args) {
+        if let Some(elem_ty) = vec_ctor_elem(&callee, &all_generic_args) {
             for arg in params {
                 self.expect(arg, Some(&elem_ty));
             }
@@ -1041,17 +1056,17 @@ impl SuffixPass {
             }
             Expr::Struct {
                 name,
-                type_args: ctor_args,
+                generic_args: ctor_args,
                 fields,
             } => {
-                // The expectation's type arguments come from an explicit
-                // annotation and take precedence; otherwise the
+                // The expectation's generic arguments come from an
+                // explicit annotation and take precedence; otherwise the
                 // constructor's own arguments carry the instantiation.
-                let args: Vec<Type> = match expected {
+                let args: Vec<GenericArg> = match expected {
                     Some(Type::Struct {
                         name: exp_name,
-                        type_args,
-                    }) if exp_name.as_str() == name.as_str() => type_args.clone(),
+                        generic_args,
+                    }) if exp_name.as_str() == name.as_str() => generic_args.clone(),
                     _ => ctor_args.clone(),
                 };
                 for field in fields {
@@ -1217,8 +1232,8 @@ fn suffix_lit(lit: &mut Lit, expected: &Type) {
 /// abstract-int defaults match Rust's `i32`, so there is nothing to
 /// fix. Bool shorthands (`vec2b`) cannot host integer literals in
 /// valid Rust.
-fn vec_ctor_elem(name: &str, type_args: &[Type]) -> Option<Type> {
-    if let [ty] = type_args {
+fn vec_ctor_elem(name: &str, type_args: &[&GenericArg]) -> Option<Type> {
+    if let [GenericArg::Type(ty)] = type_args {
         return Some(ty.clone());
     }
     let (_, scalar) = vec_ctor_shape(name, type_args)?;
@@ -1231,7 +1246,7 @@ fn vec_ctor_elem(name: &str, type_args: &[Type]) -> Option<Type> {
 /// name then supplies only the element count — `vec4::<u32>` →
 /// `(4, U32)`). Returns `None` for abstract (`vec3`) and bool
 /// (`vec3b`) shorthands without a type argument.
-fn vec_ctor_shape(name: &str, type_args: &[Type]) -> Option<(u8, ScalarType)> {
+fn vec_ctor_shape(name: &str, generic_args: &[&GenericArg]) -> Option<(u8, ScalarType)> {
     let rest = name.strip_prefix("vec")?;
     // An all-digit tail is the turbofish form (`vec4::<T>`), where the
     // type argument carries the scalar; the shorthand suffix is empty
@@ -1246,8 +1261,8 @@ fn vec_ctor_shape(name: &str, type_args: &[Type]) -> Option<(u8, ScalarType)> {
         "4" => 4,
         _ => return None,
     };
-    let scalar = match type_args {
-        [Type::Scalar(scalar)] => *scalar,
+    let scalar = match generic_args {
+        [GenericArg::Type(Type::Scalar(scalar))] => *scalar,
         _ => match suffix {
             "i" => ScalarType::I32,
             "u" => ScalarType::U32,
@@ -1325,13 +1340,17 @@ fn is_comparison(op: &BinOp) -> bool {
 }
 
 /// Replace [`Type::TypeParam`] references in `ty` with the corresponding
-/// entry of `args` (positional). Unmatched parameters are left in place;
-/// the pass no-ops on them downstream.
-fn substitute_params(ty: &mut Type, params: &[String], args: &[Type]) {
+/// entry of `args` (positional over the `Type` bucket — a struct
+/// template's type params pair with the declared type-param list, so a
+/// const slot in the merged list never shifts the indexing). Unmatched
+/// parameters are left in place; the pass no-ops on them downstream.
+/// Const slots carry no `TypeParam` and bind through the consts
+/// machinery, not here.
+fn substitute_params(ty: &mut Type, params: &[String], args: &[GenericArg]) {
     match ty {
         Type::TypeParam { name } => {
             if let Some(pos) = params.iter().position(|p| p == name)
-                && let Some(arg) = args.get(pos)
+                && let Some(arg) = type_arg_at(args, pos)
             {
                 *ty = arg.clone();
             }
@@ -1342,11 +1361,25 @@ fn substitute_params(ty: &mut Type, params: &[String], args: &[Type]) {
         | Type::Ptr { elem, .. }
         | Type::Phantom { elem }
         | Type::AssocType { ty: elem, .. } => substitute_params(elem, params, args),
-        Type::Struct { type_args, .. } => {
-            for arg in type_args {
-                substitute_params(arg, params, args);
+        Type::Struct { generic_args, .. } => {
+            for arg in generic_args {
+                if let GenericArg::Type(ta) = arg {
+                    substitute_params(ta, params, args);
+                }
             }
         }
         _ => {}
     }
+}
+
+/// The `pos`-th `Type` element of a merged generic-argument list, the
+/// positional counterpart of a declared type param (see
+/// [`substitute_params`]).
+fn type_arg_at(args: &[GenericArg], pos: usize) -> Option<&Type> {
+    args.iter()
+        .filter_map(|arg| match arg {
+            GenericArg::Type(ty) => Some(ty),
+            GenericArg::Const(_) => None,
+        })
+        .nth(pos)
 }

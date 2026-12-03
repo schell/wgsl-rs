@@ -216,7 +216,7 @@ fn bitcast(path: &str, expr: ir::Expr) -> ir::Expr {
     ir::Expr::FnCall {
         path: ir::FnPath::Ident {
             name: path.to_string(),
-            type_args: Vec::new(),
+            generic_args: Vec::new(),
         },
         params: vec![expr],
     }

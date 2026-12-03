@@ -82,6 +82,18 @@ pub enum SourceError<'a> {
         /// The assembled chunk that already defines the name.
         colliding_source_name: String,
     },
+    /// A deferred same-module template call in an instantiated entry
+    /// point could not be resolved by the runtime resolver: unknown
+    /// template, arity mismatch, or a generic-argument slot with no
+    /// binding for this instantiation. The `message` carries the
+    /// specific diagnosis with the call's span-free coordinates (the
+    /// resolver runs at assembly time, after macro spans are gone).
+    UnresolvedTemplateCall {
+        /// Name of the source being instantiated.
+        source_name: String,
+        /// The specific resolver diagnosis.
+        message: String,
+    },
 }
 
 impl<'a> std::fmt::Display for SourceError<'a> {
@@ -165,6 +177,12 @@ impl<'a> std::fmt::Display for SourceError<'a> {
                      rename one of the two (instances the same source compiled from this template \
                      are deduplicated automatically)"
                 )
+            }
+            SourceError::UnresolvedTemplateCall {
+                source_name,
+                message,
+            } => {
+                write!(f, "source '{source_name}': {message}")
             }
         }
     }

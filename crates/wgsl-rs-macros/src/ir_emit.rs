@@ -511,12 +511,12 @@ fn ty(p: &TokenStream, t: &ir::Type) -> TokenStream {
             let e = ty(p, elem);
             quote! { #p::Type::Atomic { elem: ::std::boxed::Box::new(#e) } }
         }
-        ir::Type::Struct { name, type_args } => {
-            let xs = type_args.iter().map(|t| ty(p, t));
+        ir::Type::Struct { name, generic_args } => {
+            let args = generic_args.iter().map(|arg| generic_arg(p, arg));
             quote! {
                 #p::Type::Struct {
                     name: ::std::string::String::from(#name),
-                    type_args: ::std::vec![#(#xs),*],
+                    generic_args: ::std::vec![#(#args),*],
                 }
             }
         }
@@ -785,10 +785,10 @@ fn expr(p: &TokenStream, e: &ir::Expr) -> TokenStream {
         }
         ir::Expr::Struct {
             name,
-            type_args,
+            generic_args,
             fields,
         } => {
-            let tas = type_args.iter().map(|t| ty(p, t));
+            let args = generic_args.iter().map(|arg| generic_arg(p, arg));
             let fs = fields.iter().map(|f| {
                 let m = &f.member;
                 let e = expr(p, &f.expr);
@@ -802,7 +802,7 @@ fn expr(p: &TokenStream, e: &ir::Expr) -> TokenStream {
             quote! {
                 #p::Expr::Struct {
                     name: ::std::string::String::from(#name),
-                    type_args: ::std::vec![#(#tas),*],
+                    generic_args: ::std::vec![#(#args),*],
                     fields: ::std::vec![#(#fs),*],
                 }
             }
@@ -841,38 +841,53 @@ fn expr(p: &TokenStream, e: &ir::Expr) -> TokenStream {
     }
 }
 
+/// Emit an expression that constructs one `ir::GenericArg` at runtime:
+/// types through the type emitter, concrete const values through the
+/// const-value emitter, and const-param references as constructed
+/// strings — the runtime binds those from the entry point's consts map.
+fn generic_arg(p: &TokenStream, arg: &ir::GenericArg) -> TokenStream {
+    match arg {
+        ir::GenericArg::Type(t) => {
+            let t = ty(p, t);
+            quote! { #p::GenericArg::Type(#t) }
+        }
+        ir::GenericArg::Const(ir::ConstArg::Value(value)) => {
+            let v = emit_const_value(p, *value);
+            quote! { #p::GenericArg::Const(#p::ConstArg::Value(#v)) }
+        }
+        ir::GenericArg::Const(ir::ConstArg::Param(name)) => {
+            quote! {
+                #p::GenericArg::Const(#p::ConstArg::Param(::std::string::String::from(#name)))
+            }
+        }
+    }
+}
+
 fn fn_path(p: &TokenStream, path: &ir::FnPath) -> TokenStream {
     match path {
-        ir::FnPath::Ident { name, type_args } => {
-            let tas = type_args.iter().map(|t| ty(p, t));
+        ir::FnPath::Ident { name, generic_args } => {
+            let args = generic_args.iter().map(|arg| generic_arg(p, arg));
             quote! {
                 #p::FnPath::Ident {
                     name: ::std::string::String::from(#name),
-                    type_args: ::std::vec![#(#tas),*],
+                    generic_args: ::std::vec![#(#args),*],
                 }
             }
         }
         ir::FnPath::TypeMethod {
             ty: t,
             method,
-            type_args: struct_type_args,
-            method_type_args,
-            method_const_args,
+            struct_args,
+            method_args,
         } => {
-            let struct_tas = struct_type_args.iter().map(|t| ty(p, t));
-            let type_args_tokens: Vec<TokenStream> =
-                method_type_args.iter().map(|arg| ty(p, arg)).collect();
-            let const_args_tokens: Vec<TokenStream> = method_const_args
-                .iter()
-                .map(|value| emit_const_value(p, *value))
-                .collect();
+            let struct_args = struct_args.iter().map(|arg| generic_arg(p, arg));
+            let method_args = method_args.iter().map(|arg| generic_arg(p, arg));
             quote! {
                 #p::FnPath::TypeMethod {
                     ty: ::std::string::String::from(#t),
                     method: ::std::string::String::from(#method),
-                    type_args: ::std::vec![#(#struct_tas),*],
-                    method_type_args: ::std::vec![#(#type_args_tokens),*],
-                    method_const_args: ::std::vec![#(#const_args_tokens),*],
+                    struct_args: ::std::vec![#(#struct_args),*],
+                    method_args: ::std::vec![#(#method_args),*],
                 }
             }
         }

@@ -135,7 +135,7 @@ pub enum StaticType<'a> {
     },
     Struct {
         name: &'a str,
-        type_args: &'a [StaticType<'a>],
+        generic_args: &'a [StaticGenericArg<'a>],
     },
     Ptr {
         address_space: AddressSpace,
@@ -198,9 +198,9 @@ impl<'a> From<&StaticType<'a>> for Type {
             StaticType::Atomic { elem } => Type::Atomic {
                 elem: Box::new(Type::from(*elem)),
             },
-            StaticType::Struct { name, type_args } => Type::Struct {
+            StaticType::Struct { name, generic_args } => Type::Struct {
                 name: name.to_string(),
-                type_args: conv(type_args),
+                generic_args: conv(generic_args),
             },
             StaticType::Ptr {
                 address_space,
@@ -239,6 +239,43 @@ impl<'a> From<&StaticType<'a>> for Type {
     }
 }
 
+/// Borrowed mirror of [`ConstArg`].
+///
+/// `ConstValue` is a pure const value and is reused; the `Param` name
+/// mirrors as `&'a str` per the mirror rules above.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StaticConstArg<'a> {
+    Value(ConstValue),
+    Param(&'a str),
+}
+
+/// Owned copy of the borrowed const argument.
+impl<'a> From<&StaticConstArg<'a>> for ConstArg {
+    fn from(s: &StaticConstArg<'a>) -> Self {
+        match s {
+            StaticConstArg::Value(value) => ConstArg::Value(*value),
+            StaticConstArg::Param(name) => ConstArg::Param(name.to_string()),
+        }
+    }
+}
+
+/// Borrowed mirror of [`GenericArg`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StaticGenericArg<'a> {
+    Type(&'a StaticType<'a>),
+    Const(StaticConstArg<'a>),
+}
+
+/// Owned copy of the borrowed generic argument.
+impl<'a> From<&StaticGenericArg<'a>> for GenericArg {
+    fn from(s: &StaticGenericArg<'a>) -> Self {
+        match s {
+            StaticGenericArg::Type(ty) => GenericArg::Type(Type::from(*ty)),
+            StaticGenericArg::Const(arg) => GenericArg::Const(ConstArg::from(arg)),
+        }
+    }
+}
+
 /// Borrowed mirror of [`Lit`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StaticLit<'a> {
@@ -268,14 +305,13 @@ impl<'a> From<&StaticLit<'a>> for Lit {
 pub enum StaticFnPath<'a> {
     Ident {
         name: &'a str,
-        type_args: &'a [StaticType<'a>],
+        generic_args: &'a [StaticGenericArg<'a>],
     },
     TypeMethod {
         ty: &'a str,
         method: &'a str,
-        type_args: &'a [StaticType<'a>],
-        method_type_args: &'a [StaticType<'a>],
-        method_const_args: &'a [ConstValue],
+        struct_args: &'a [StaticGenericArg<'a>],
+        method_args: &'a [StaticGenericArg<'a>],
     },
 }
 
@@ -283,22 +319,20 @@ pub enum StaticFnPath<'a> {
 impl<'a> From<&StaticFnPath<'a>> for FnPath {
     fn from(s: &StaticFnPath<'a>) -> Self {
         match s {
-            StaticFnPath::Ident { name, type_args } => FnPath::Ident {
+            StaticFnPath::Ident { name, generic_args } => FnPath::Ident {
                 name: name.to_string(),
-                type_args: conv(type_args),
+                generic_args: conv(generic_args),
             },
             StaticFnPath::TypeMethod {
                 ty,
                 method,
-                type_args,
-                method_type_args,
-                method_const_args,
+                struct_args,
+                method_args,
             } => FnPath::TypeMethod {
                 ty: ty.to_string(),
                 method: method.to_string(),
-                type_args: conv(type_args),
-                method_type_args: conv(method_type_args),
-                method_const_args: method_const_args.to_vec(),
+                struct_args: conv(struct_args),
+                method_args: conv(method_args),
             },
         }
     }
@@ -358,7 +392,7 @@ pub enum StaticExpr<'a> {
     },
     Struct {
         name: &'a str,
-        type_args: &'a [StaticType<'a>],
+        generic_args: &'a [StaticGenericArg<'a>],
         fields: &'a [StaticFieldValue<'a>],
     },
     FieldAccess {
@@ -416,11 +450,11 @@ impl<'a> From<&StaticExpr<'a>> for Expr {
             },
             StaticExpr::Struct {
                 name,
-                type_args,
+                generic_args,
                 fields,
             } => Expr::Struct {
                 name: name.to_string(),
-                type_args: conv(type_args),
+                generic_args: conv(generic_args),
                 fields: conv(fields),
             },
             StaticExpr::FieldAccess { base, field } => Expr::FieldAccess {
@@ -1347,7 +1381,7 @@ mod tests {
                     name: "FRAME".into(),
                     ty: Type::Struct {
                         name: "Frame".into(),
-                        type_args: vec![],
+                        generic_args: vec![],
                     },
                     attrs: vec![],
                 }),
@@ -1547,11 +1581,11 @@ mod tests {
                 },
                 Type::Struct {
                     name: "Frame".into(),
-                    type_args: vec![],
+                    generic_args: vec![],
                 },
                 Type::Struct {
                     name: "Pair".into(),
-                    type_args: vec![scalar(ScalarType::F32)],
+                    generic_args: vec![GenericArg::Type(scalar(ScalarType::F32))],
                 },
                 Type::Sampler,
                 Type::SamplerComparison,
@@ -1722,7 +1756,7 @@ mod tests {
             rhs: Expr::FnCall {
                 path: FnPath::Ident {
                     name: "max".into(),
-                    type_args: vec![],
+                    generic_args: vec![],
                 },
                 params: vec![ident("v"), ident("w")],
             },
@@ -1733,9 +1767,8 @@ mod tests {
                 path: FnPath::TypeMethod {
                     ty: "MyType".into(),
                     method: "get".into(),
-                    type_args: vec![scalar(ScalarType::F32)],
-                    method_type_args: [].into(),
-                    method_const_args: [].into(),
+                    struct_args: vec![GenericArg::Type(scalar(ScalarType::F32))],
+                    method_args: vec![],
                 },
                 params: vec![],
             },
@@ -1744,7 +1777,7 @@ mod tests {
             lhs: ident("v"),
             rhs: Expr::Struct {
                 name: "Pair".into(),
-                type_args: vec![scalar(ScalarType::F32)],
+                generic_args: vec![GenericArg::Type(scalar(ScalarType::F32))],
                 fields: vec![FieldValue {
                     member: "x".into(),
                     expr: lit_float("1.0"),
@@ -2324,11 +2357,11 @@ mod tests {
             },
             Expr::Struct {
                 name,
-                type_args,
+                generic_args,
                 fields,
             } => StaticExpr::Struct {
                 name: leak_str(name),
-                type_args: leak_slice(type_args.iter().map(to_static_type).collect()),
+                generic_args: leak_slice(generic_args.iter().map(to_static_generic_arg).collect()),
                 fields: leak_slice(fields.iter().map(to_static_field_value).collect()),
             },
             Expr::FieldAccess { base, field } => StaticExpr::FieldAccess {
@@ -2360,24 +2393,34 @@ mod tests {
         }
     }
 
+    fn to_static_generic_arg(arg: &GenericArg) -> StaticGenericArg<'static> {
+        match arg {
+            GenericArg::Type(ty) => StaticGenericArg::Type(leak_box(to_static_type(ty))),
+            GenericArg::Const(ConstArg::Value(value)) => {
+                StaticGenericArg::Const(StaticConstArg::Value(*value))
+            }
+            GenericArg::Const(ConstArg::Param(name)) => {
+                StaticGenericArg::Const(StaticConstArg::Param(leak_str(name)))
+            }
+        }
+    }
+
     fn to_static_fn_path(path: &FnPath) -> StaticFnPath<'static> {
         match path {
-            FnPath::Ident { name, type_args } => StaticFnPath::Ident {
+            FnPath::Ident { name, generic_args } => StaticFnPath::Ident {
                 name: leak_str(name),
-                type_args: leak_slice(type_args.iter().map(to_static_type).collect()),
+                generic_args: leak_slice(generic_args.iter().map(to_static_generic_arg).collect()),
             },
             FnPath::TypeMethod {
                 ty,
                 method,
-                type_args,
-                method_type_args,
-                method_const_args,
+                struct_args,
+                method_args,
             } => StaticFnPath::TypeMethod {
                 ty: leak_str(ty),
                 method: leak_str(method),
-                type_args: leak_slice(type_args.iter().map(to_static_type).collect()),
-                method_type_args: leak_slice(method_type_args.iter().map(to_static_type).collect()),
-                method_const_args: leak_slice(method_const_args.to_vec()),
+                struct_args: leak_slice(struct_args.iter().map(to_static_generic_arg).collect()),
+                method_args: leak_slice(method_args.iter().map(to_static_generic_arg).collect()),
             },
         }
     }
@@ -2418,9 +2461,9 @@ mod tests {
             Type::Atomic { elem } => StaticType::Atomic {
                 elem: leak_box(to_static_type(elem)),
             },
-            Type::Struct { name, type_args } => StaticType::Struct {
+            Type::Struct { name, generic_args } => StaticType::Struct {
                 name: leak_str(name),
-                type_args: leak_slice(type_args.iter().map(to_static_type).collect()),
+                generic_args: leak_slice(generic_args.iter().map(to_static_generic_arg).collect()),
             },
             Type::Ptr {
                 address_space,

@@ -18,7 +18,10 @@
 //! * Vector / matrix constructors lower-case their type names.
 //! * Integer suffix translation (`u32` / `usize` → `u`, `i32` / `isize` → `i`).
 
-use crate::*;
+use crate::{
+    substitute::{const_value_to_ident, generic_arg_to_ident},
+    *,
+};
 
 pub mod builtin_lookup;
 
@@ -40,7 +43,9 @@ pub fn items_need_tier1_extension(items: &[Item]) -> bool {
             | Type::RuntimeArray { elem }
             | Type::Atomic { elem }
             | Type::Ptr { elem, .. } => type_uses_tier1(elem),
-            Type::Struct { type_args, .. } => type_args.iter().any(type_uses_tier1),
+            Type::Struct { generic_args, .. } => generic_args
+                .iter()
+                .any(|arg| matches!(arg, GenericArg::Type(ty) if type_uses_tier1(ty))),
             _ => false,
         }
     }
@@ -595,6 +600,30 @@ fn interp_sampling_name(s: InterpolationSampling) -> &'static str {
     }
 }
 
+fn write_type_or_const_param_placeholder(w: &mut Writer, name: &str) {
+    w.write(&format!("__TP{name}__"));
+}
+
+// ===== Generics =====
+
+fn write_const_generic_arg(w: &mut Writer, cg: &ConstArg) {
+    match cg {
+        // Byte-mirrors the macro-side instance-name composition: a
+        // concrete const spells its identifier form (negative ints get
+        // the `n` prefix), so an un-rewritten concrete call composes the
+        // exact name a macro-time instance carries.
+        ConstArg::Value(value) => w.write(&const_value_to_ident(value)),
+        ConstArg::Param(p) => write_type_or_const_param_placeholder(w, p),
+    }
+}
+
+fn write_generic_arg(w: &mut Writer, arg: &GenericArg) {
+    match arg {
+        GenericArg::Type(ta) => write_type(w, ta),
+        GenericArg::Const(ca) => write_const_generic_arg(w, ca),
+    }
+}
+
 // ===== Types =====
 
 fn write_type(w: &mut Writer, ty: &Type) {
@@ -648,11 +677,12 @@ fn write_type(w: &mut Writer, ty: &Type) {
             write_type(w, elem);
             w.write(">");
         }
-        Type::Struct { name, type_args: _ } => {
-            // The IR may carry type_args on Struct types when describing
-            // a generic instantiation pre-substitution (e.g. `Pair<T>`),
-            // but at render time we expect the name to already be
-            // monomorphized. Any leftover type_args are ignored.
+        Type::Struct { name, .. } => {
+            // The IR may carry generic args on Struct types when
+            // describing a generic instantiation pre-substitution (e.g.
+            // `Pair<T>`, `Grid::<D>`), but at render time we expect the
+            // name to already be monomorphized. Any leftover arguments
+            // are ignored.
             w.write(name);
         }
         Type::Ptr {
@@ -692,7 +722,7 @@ fn write_type(w: &mut Writer, ty: &Type) {
             // Templates leave TypeParam unresolved; we render a unique
             // placeholder. This should not normally be reached when
             // rendering instantiated modules.
-            w.write(&format!("__TP{name}__"));
+            write_type_or_const_param_placeholder(w, name);
         }
         Type::Phantom { .. } => {
             unreachable!(
@@ -727,15 +757,30 @@ fn type_base_name(ty: &Type) -> String {
         }
         Type::Matrix { columns, rows, .. } => format!("mat{columns}x{rows}f"),
         Type::Struct {
-            name, type_args, ..
+            name, generic_args, ..
         } => {
-            if type_args.is_empty() {
+            if generic_args.is_empty() {
                 name.clone()
             } else {
-                // Mangled generic struct name (e.g. Something_f32)
+                // Mangled generic struct name (e.g. Something_f32). Type
+                // elements first, then const slots — the bucket order the
+                // macro-side manglers compose with, so this name and a
+                // macro-stamped instance stay byte-identical. A const
+                // slot spells its identifier form (value mangling, raw
+                // encoded name for params), like `generic_arg_to_ident`.
                 let mut components: Vec<String> = vec![name.clone()];
-                for ta in type_args {
-                    components.push(type_base_name(ta));
+                for arg in generic_args {
+                    if let GenericArg::Type(ta) = arg {
+                        components.push(type_base_name(ta));
+                    }
+                }
+                for arg in generic_args {
+                    if let GenericArg::Const(cg) = arg {
+                        components.push(match cg {
+                            ConstArg::Value(value) => const_value_to_ident(value),
+                            ConstArg::Param(p) => p.clone(),
+                        });
+                    }
                 }
                 let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
                 crate::mangle::mangle(&str_components)
@@ -897,7 +942,9 @@ fn write_expr(w: &mut Writer, e: &Expr) {
             // the ordinary call rendering (the macro rejects such calls at
             // parse time, so this is defense in depth).
             let lowered_as_binop = match path {
-                FnPath::Ident { type_args, .. } if type_args.is_empty() && params.len() == 2 => {
+                FnPath::Ident { generic_args, .. }
+                    if generic_args.is_empty() && params.len() == 2 =>
+                {
                     let FnPath::Ident { name, .. } = path else {
                         unreachable!("matched Ident above")
                     };
@@ -928,10 +975,10 @@ fn write_expr(w: &mut Writer, e: &Expr) {
         }
         Expr::Struct {
             name,
-            type_args: _,
+            generic_args: _,
             fields,
         } => {
-            // Leftover type_args (from a pre-substitution generic
+            // Leftover generic args (from a pre-substitution generic
             // construction expression) are ignored at render time — the
             // name is already monomorphized.
             //
@@ -983,20 +1030,19 @@ fn write_expr(w: &mut Writer, e: &Expr) {
 
 fn write_fn_path(w: &mut Writer, p: &FnPath) {
     match p {
-        FnPath::Ident { name, type_args } => {
+        FnPath::Ident { name, generic_args } => {
             let name = builtin_lookup::lookup(name).unwrap_or(name);
             w.write(name);
-            for ta in type_args {
+            for ga in generic_args {
                 w.write("_");
-                write_type(w, ta);
+                write_generic_arg(w, ga);
             }
         }
         FnPath::TypeMethod {
             ty,
             method,
-            type_args,
-            method_type_args,
-            method_const_args,
+            struct_args,
+            method_args,
         } => {
             // Resolve written Rust spellings (`Vec2f`) to the WGSL
             // predeclared name (`vec2f`) before mangling, so call sites
@@ -1006,52 +1052,16 @@ fn write_fn_path(w: &mut Writer, p: &FnPath) {
             // passes through the macro crate, so this resolution must
             // live here (wgsl-rs#230).
             let ty = builtin_lookup::lookup_type_name(ty).unwrap_or(ty);
-            if method_type_args.is_empty() && method_const_args.is_empty() {
-                w.write(&mangle(&[ty, method]));
-            } else {
-                // Method-level generic arguments preserved for runtime
-                // method-instantiation (wgslrs-17.6): compose the instance
-                // name from the (possibly substituted) args, exactly the
-                // component list the macro-side `mangle_method_name` uses.
-                // Symbolic args render placeholder names — this only ever
-                // reaches WGSL if a call that should have been rewritten
-                // (at macro time or by the runtime instantiator) was not,
-                // and WGSL validation fails loudly on the un-mangled name.
-                let mut components: Vec<String> =
-                    Vec::with_capacity(2 + method_type_args.len() + method_const_args.len());
-                components.push(ty.to_string());
-                components.push(method.to_string());
-                for arg in method_type_args {
-                    components.push(type_to_ident(arg));
-                }
-                for value in method_const_args {
-                    components.push(const_value_to_ident(value));
-                }
-                let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
-                let name = mangle(&str_components);
-                w.write(&name);
-            }
-            // Struct-segment turbofish arguments ride after the mangled
-            // name, preserving the pre-refactor suffix-loop shape. In
-            // concrete WGSL these are always empty (struct instantiation
-            // folds them into `ty`); a leftover here renders a name that
-            // WGSL validation rejects loudly.
-            for ta in type_args {
-                w.write("_");
-                write_type(w, ta);
-            }
+            let mut components = vec![ty];
+            let subcomps = struct_args
+                .iter()
+                .map(generic_arg_to_ident)
+                .chain(std::iter::once(method.clone()))
+                .chain(method_args.iter().map(generic_arg_to_ident))
+                .collect::<Vec<_>>();
+            components.extend(subcomps.iter().map(|s| s.as_str()));
+            w.write(&mangle(&components));
         }
-    }
-}
-
-/// Mangles a const value the way the macro-side `mangle_const_value`
-/// does: negative ints with an `n` prefix (a `-` cannot appear in a WGSL
-/// identifier), bools spelled `true`/`false` (wgslrs-17.6).
-fn const_value_to_ident(value: &ConstValue) -> String {
-    match value {
-        ConstValue::Int(n) if *n < 0 => format!("n{}", n.unsigned_abs()),
-        ConstValue::Int(n) => n.to_string(),
-        ConstValue::Bool(b) => b.to_string(),
     }
 }
 
@@ -1494,9 +1504,8 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "Vec2f".to_string(),
                 method: "from_array".to_string(),
-                type_args: Vec::new(),
-                method_type_args: Vec::new(),
-                method_const_args: Vec::new(),
+                struct_args: Vec::new(),
+                method_args: Vec::new(),
             },
             params: vec![],
         };
@@ -1506,9 +1515,8 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "Mat2x3f".to_string(),
                 method: "zero".to_string(),
-                type_args: Vec::new(),
-                method_type_args: Vec::new(),
-                method_const_args: Vec::new(),
+                struct_args: Vec::new(),
+                method_args: Vec::new(),
             },
             params: vec![],
         };
@@ -1523,9 +1531,8 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "MyStruct".to_string(),
                 method: "get".to_string(),
-                type_args: Vec::new(),
-                method_type_args: Vec::new(),
-                method_const_args: Vec::new(),
+                struct_args: Vec::new(),
+                method_args: Vec::new(),
             },
             params: vec![],
         };
@@ -1536,9 +1543,8 @@ mod tests {
             path: FnPath::TypeMethod {
                 ty: "MyVec3f".to_string(),
                 method: "get".to_string(),
-                type_args: Vec::new(),
-                method_type_args: Vec::new(),
-                method_const_args: Vec::new(),
+                struct_args: Vec::new(),
+                method_args: Vec::new(),
             },
             params: vec![],
         };
@@ -1571,7 +1577,7 @@ mod tests {
     fn expr_struct_resolves_builtin_type_spelling() {
         let e = Expr::Struct {
             name: "Vec2f".to_string(),
-            type_args: vec![],
+            generic_args: vec![],
             fields: vec![
                 FieldValue {
                     member: "x".to_string(),
@@ -1591,7 +1597,7 @@ mod tests {
 
         let e = Expr::Struct {
             name: "Vec2b".to_string(),
-            type_args: vec![],
+            generic_args: vec![],
             fields: vec![FieldValue {
                 member: "x".to_string(),
                 expr: Expr::Lit(Lit::Bool(true)),
@@ -1601,7 +1607,7 @@ mod tests {
 
         let e = Expr::Struct {
             name: "Light".to_string(),
-            type_args: vec![],
+            generic_args: vec![],
             fields: vec![],
         };
         assert_eq!(render_expr(&e), "Light()");

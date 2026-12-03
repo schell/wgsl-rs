@@ -235,3 +235,14 @@ let module: ir::Module = entry_point::instantiate::<4>();
 Const params use a separate positional namespace (`{fn}_c{i}`) so type and const params on the same entry point don't collide. The `instantiate::<...>()` turbofish accepts both type and const arguments in the order they're declared on the entry point.
 
 A `bool` const param on an entry point instantiates the same way, with the flag value: `entry_point::instantiate::<true>()`. This is the compile-time feature-flag pattern; entry points keep their un-mangled Rust name in concrete instantiations, so linkage lookups use the plain name. See [Bool const parameters](generic-functions.md#bool-const-parameters).
+
+## Calling Generic Functions from Entry Points
+
+A generic entry point can call a same-module generic function with its own
+parameters, and the callee specializes per instantiation. At macro time the
+call can't be specialized yet, so it stays generic in the shipped module;
+each `instantiate::<…>()` binds the entry point's parameters into the call,
+stamps the callee's instance (`scale_1` for `main::<1>()`), and rewrites the
+call site. The instance name is deduplicated against specializations the
+module already compiled, and a generated name that collides with an authored
+function fails the instantiate call loudly instead of silently retargeting.

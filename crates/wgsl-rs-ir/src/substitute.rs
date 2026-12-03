@@ -128,14 +128,20 @@ fn rename_fn(f: &mut ItemFn, from: &str, to: &str) {
     rename_block(&mut f.block, from, to);
 }
 
+fn rename_generic_arg(arg: &mut GenericArg, from: &str, to: &str) {
+    if let GenericArg::Type(ty) = arg {
+        rename_type(ty, from, to);
+    }
+}
+
 fn rename_type(ty: &mut Type, from: &str, to: &str) {
     match ty {
-        Type::Struct { name, type_args } => {
+        Type::Struct { name, generic_args } => {
             if name == from {
                 *name = to.to_string();
             }
-            for ta in type_args {
-                rename_type(ta, from, to);
+            for arg in generic_args {
+                rename_generic_arg(arg, from, to);
             }
         }
         Type::Array { elem, len } => {
@@ -195,26 +201,28 @@ fn rename_expr(e: &mut Expr, from: &str, to: &str) {
             match path {
                 FnPath::Ident {
                     name: called,
-                    type_args,
+                    generic_args,
                 } => {
                     if called == from {
                         *called = to.to_string();
                     }
-                    for ta in type_args.iter_mut() {
-                        rename_type(ta, from, to);
-                    }
+                    generic_args
+                        .iter_mut()
+                        .for_each(|arg| rename_generic_arg(arg, from, to));
                 }
                 FnPath::TypeMethod {
                     ty,
-                    method_type_args,
+                    struct_args,
+                    method_args,
                     ..
                 } => {
                     if ty == from {
                         *ty = to.to_string();
                     }
-                    for arg in method_type_args.iter_mut() {
-                        rename_type(arg, from, to);
-                    }
+                    struct_args
+                        .iter_mut()
+                        .chain(method_args.iter_mut())
+                        .for_each(|arg| rename_generic_arg(arg, from, to));
                 }
             }
             for p in params {
@@ -223,14 +231,14 @@ fn rename_expr(e: &mut Expr, from: &str, to: &str) {
         }
         Expr::Struct {
             name,
-            type_args,
+            generic_args,
             fields,
         } => {
             if name == from {
                 *name = to.to_string();
             }
-            for ta in type_args {
-                rename_type(ta, from, to);
+            for arg in generic_args {
+                rename_generic_arg(arg, from, to);
             }
             for f in fields {
                 rename_expr(&mut f.expr, from, to);
@@ -376,6 +384,12 @@ fn sub_fn(f: &mut ItemFn, s: &HashMap<String, Type>) {
 
 // ===== Types =====
 
+fn sub_type_in_generic_arg(arg: &mut GenericArg, s: &HashMap<String, Type>) {
+    if let GenericArg::Type(ty) = arg {
+        sub_type(ty, s);
+    }
+}
+
 fn sub_type(ty: &mut Type, s: &HashMap<String, Type>) {
     // Outer match first to detect a TypeParam at the top of the tree.
     if let Type::TypeParam { name } = ty {
@@ -404,9 +418,9 @@ fn sub_type(ty: &mut Type, s: &HashMap<String, Type>) {
             sub_expr(len, s);
         }
         Type::RuntimeArray { elem } | Type::Atomic { elem } => sub_type(elem, s),
-        Type::Struct { type_args, .. } => {
-            for ta in type_args {
-                sub_type(ta, s);
+        Type::Struct { generic_args, .. } => {
+            for arg in generic_args {
+                sub_type_in_generic_arg(arg, s);
             }
         }
         Type::Ptr { elem, .. } => sub_type(elem, s),
@@ -460,25 +474,25 @@ fn sub_expr(e: &mut Expr, s: &HashMap<String, Type>) {
             // key on. Every path now owns its arguments, so the
             // substitution reaches both argument lists on the path.
             match path {
-                FnPath::Ident { type_args, .. } => {
-                    for ta in type_args.iter_mut() {
-                        sub_type(ta, s);
+                FnPath::Ident { generic_args, .. } => {
+                    for ga in generic_args.iter_mut() {
+                        sub_type_in_generic_arg(ga, s);
                     }
                 }
                 FnPath::TypeMethod {
                     ty,
-                    type_args,
-                    method_type_args,
+                    struct_args,
+                    method_args,
                     ..
                 } => {
                     if let Some(concrete) = s.get(ty.as_str()) {
                         *ty = type_to_ident(concrete);
                     }
-                    for ta in type_args.iter_mut() {
-                        sub_type(ta, s);
+                    for ta in struct_args.iter_mut() {
+                        sub_type_in_generic_arg(ta, s);
                     }
-                    for arg in method_type_args.iter_mut() {
-                        sub_type(arg, s);
+                    for arg in method_args.iter_mut() {
+                        sub_type_in_generic_arg(arg, s);
                     }
                 }
             }
@@ -488,7 +502,7 @@ fn sub_expr(e: &mut Expr, s: &HashMap<String, Type>) {
         }
         Expr::Struct {
             name,
-            type_args,
+            generic_args,
             fields,
         } => {
             // Struct construction expressions like `T { ... }` where `T`
@@ -496,8 +510,8 @@ fn sub_expr(e: &mut Expr, s: &HashMap<String, Type>) {
             if let Some(concrete) = s.get(name.as_str()) {
                 *name = type_to_ident(concrete);
             }
-            for ta in type_args {
-                sub_type(ta, s);
+            for arg in generic_args {
+                sub_type_in_generic_arg(arg, s);
             }
             for f in fields {
                 sub_expr(&mut f.expr, s);
@@ -508,6 +522,34 @@ fn sub_expr(e: &mut Expr, s: &HashMap<String, Type>) {
             sub_type(elem_type, s);
             sub_expr(len, s);
         }
+    }
+}
+
+/// Mangles a const value the way the macro-side `mangle_const_value`
+/// does: negative ints with an `n` prefix (a `-` cannot appear in a WGSL
+/// identifier), bools spelled `true`/`false` (wgslrs-17.6). The render
+/// side's instance name composition and the macro-side instance naming
+/// must agree byte-for-byte, so this helper owns the const spelling.
+pub fn const_value_to_ident(value: &ConstValue) -> String {
+    match value {
+        ConstValue::Int(n) if *n < 0 => format!("n{}", n.unsigned_abs()),
+        ConstValue::Int(n) => n.to_string(),
+        ConstValue::Bool(b) => b.to_string(),
+    }
+}
+
+/// The identifier component carried by one generic argument, wherever an
+/// argument list composes into a mangled name (e.g. the
+/// `mangle_method_name` component list). Types spell via
+/// [`type_to_ident`]; concrete const values spell via
+/// [`const_value_to_ident`]; a `ConstArg::Param` carries its raw encoded
+/// name, the deliberate "un-mangled name" spelling for symbolic method
+/// args that must fail WGSL validation loudly if never rewritten.
+pub fn generic_arg_to_ident(arg: &GenericArg) -> String {
+    match arg {
+        GenericArg::Type(ty) => type_to_ident(ty),
+        GenericArg::Const(ConstArg::Value(value)) => const_value_to_ident(value),
+        GenericArg::Const(ConstArg::Param(p)) => p.clone(),
     }
 }
 
@@ -869,9 +911,9 @@ fn sub_type_const(ty: &mut Type, consts: &HashMap<String, ConstValue>) {
             sub_expr_const(len, consts);
         }
         Type::RuntimeArray { elem } | Type::Atomic { elem } => sub_type_const(elem, consts),
-        Type::Struct { type_args, .. } => {
-            for ta in type_args {
-                sub_type_const(ta, consts);
+        Type::Struct { generic_args, .. } => {
+            for arg in generic_args {
+                sub_const_in_generic_arg(arg, consts);
             }
         }
         Type::Ptr { elem, .. } => sub_type_const(elem, consts),
@@ -941,6 +983,19 @@ fn expect_nonneg_const(len: &Expr, consts: &HashMap<String, ConstValue>) {
     }
 }
 
+fn sub_const_in_generic_arg(arg: &mut GenericArg, consts: &HashMap<String, ConstValue>) {
+    match arg {
+        GenericArg::Type(ty) => sub_type_const(ty, consts),
+        GenericArg::Const(value) => {
+            if let ConstArg::Param(p) = value {
+                if let Some(replacement) = consts.get(p) {
+                    *value = ConstArg::Value(*replacement);
+                }
+            }
+        }
+    }
+}
+
 fn sub_expr_const(e: &mut Expr, consts: &HashMap<String, ConstValue>) {
     match e {
         Expr::Ident(name) => {
@@ -986,12 +1041,22 @@ fn sub_expr_const(e: &mut Expr, consts: &HashMap<String, ConstValue>) {
             // const-param name. The paths' type-argument lists are still
             // walked: array-length consts can ride in turbofish args
             // (`foo::<[u32; N]>`).
+            let mut args = vec![];
             match path {
-                FnPath::Ident { type_args, .. } | FnPath::TypeMethod { type_args, .. } => {
-                    for ta in type_args.iter_mut() {
-                        sub_type_const(ta, consts);
-                    }
+                FnPath::Ident { generic_args, .. } => {
+                    args.extend(generic_args.iter_mut());
                 }
+                FnPath::TypeMethod {
+                    struct_args,
+                    method_args,
+                    ..
+                } => {
+                    args.extend(struct_args.iter_mut());
+                    args.extend(method_args.iter_mut());
+                }
+            }
+            for arg in args.iter_mut() {
+                sub_const_in_generic_arg(arg, consts);
             }
             for p in params {
                 sub_expr_const(p, consts);
@@ -999,14 +1064,14 @@ fn sub_expr_const(e: &mut Expr, consts: &HashMap<String, ConstValue>) {
         }
         Expr::Struct {
             name: _,
-            type_args,
+            generic_args,
             fields,
         } => {
             // Note: do NOT rewrite `name` here — it's a struct type
             // name, not a const-param reference (see the note on
             // `Expr::FnCall` above).
-            for ta in type_args {
-                sub_type_const(ta, consts);
+            for arg in generic_args {
+                sub_const_in_generic_arg(arg, consts);
             }
             for f in fields {
                 sub_expr_const(&mut f.expr, consts);
@@ -1217,6 +1282,55 @@ fn ref_const(c: &ItemConst, t: &HashSet<String>) -> Option<UnresolvedTemplateRef
     ref_type(&c.ty, t).or_else(|| ref_expr(&c.expr, t))
 }
 
+/// One pending rewrite of a symbolic `Type::method(..)` call inside an
+/// instantiated template body: the method instance the shipped call
+/// resolves to.
+///
+/// Built by the runtime instantiator, one per resolved
+/// `crate::MethodDependency` (a runtime-side record) with the enclosing
+/// template's type args substituted into [`Rewrite::spec_args`], and
+/// consumed by [`crate::substitute::rewrite_method_calls`]. A matching
+/// call site becomes `FnPath::Ident { name: instance_name }` with every
+/// argument list on the path cleared, byte-for-byte what the
+/// macro-time instantiation writes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rewrite {
+    /// The call head's self-type name exactly as written in the shipped
+    /// body (e.g. `Counter`), matched verbatim against the call's `ty`
+    /// after the enclosing template's substitution ran. Concrete by
+    /// construction: symbolic method-dep heads (`Wrapper::<T>::…`) are
+    /// fenced at the macro crate, so this can never name a type param.
+    pub self_name: String,
+    /// The method segment name (e.g. `add`).
+    pub method: String,
+    /// The method segment's arguments as the call site carries them *after*
+    /// the enclosing template's substitution: concrete values and types
+    /// substituted from the enclosing template's parameters, in the call's
+    /// declared order. Part of the match key on purpose: one shipped body
+    /// may call the same `(self_name, method)` with two different mappings,
+    /// and each call site must target its own instance. Matching on
+    /// `(self_name, method)` alone would rewrite both call sites to the
+    /// first instance.
+    pub spec_args: Vec<GenericArg>,
+    /// The mangled instance fn name a matching call is rewritten to
+    /// (e.g. `Counter_add_4`), composed as
+    /// `mangle([self_name, method, spec_args…])`. Those are the same
+    /// components the macro-side `mangle_method_name` uses, so a
+    /// runtime-resolved instance and a provider's macro-time instance
+    /// share one name and dedup through the wgsl-rs#5 provenance.
+    pub instance_name: String,
+}
+
+impl Rewrite {
+    /// Whether a call site's path matches this rewrite: same self name,
+    /// same method, and the (post-substitution) method segment args
+    /// identical. The equality lives here so the rewrite key semantics
+    /// have exactly one definition, next to the fields that make it up.
+    pub fn matches_call(&self, ty: &str, method: &str, method_args: &[GenericArg]) -> bool {
+        self.self_name == ty && self.method == method && self.spec_args == method_args
+    }
+}
+
 /// Rewrites method-turbofish calls in `items` to their instantiated
 /// fn names (wgslrs-17.6).
 ///
@@ -1232,7 +1346,7 @@ fn ref_const(c: &ItemConst, t: &HashSet<String>) -> Option<UnresolvedTemplateRef
 /// instance, orphaning the second chunk and retargeting the call at
 /// the wrong specialization. Specs and calls whose shapes differ are
 /// untouched.
-pub fn rewrite_method_calls(items: &mut [Item], rewrites: &[(String, String, Vec<Type>, String)]) {
+pub fn rewrite_method_calls(items: &mut [Item], rewrites: &[Rewrite]) {
     if rewrites.is_empty() {
         return;
     }
@@ -1241,7 +1355,7 @@ pub fn rewrite_method_calls(items: &mut [Item], rewrites: &[(String, String, Vec
     }
 }
 
-fn rewrite_method_calls_in_item(item: &mut Item, rewrites: &[(String, String, Vec<Type>, String)]) {
+fn rewrite_method_calls_in_item(item: &mut Item, rewrites: &[Rewrite]) {
     match item {
         Item::Fn(f) => rewrite_method_calls_in_fn(f, rewrites),
         Item::Impl(i) => {
@@ -1266,7 +1380,7 @@ fn rewrite_method_calls_in_item(item: &mut Item, rewrites: &[(String, String, Ve
     }
 }
 
-fn rewrite_method_calls_in_fn(f: &mut ItemFn, rewrites: &[(String, String, Vec<Type>, String)]) {
+fn rewrite_method_calls_in_fn(f: &mut ItemFn, rewrites: &[Rewrite]) {
     for arg in &mut f.inputs {
         rewrite_method_calls_in_type(&mut arg.ty, rewrites);
     }
@@ -1276,11 +1390,11 @@ fn rewrite_method_calls_in_fn(f: &mut ItemFn, rewrites: &[(String, String, Vec<T
     rewrite_method_calls_in_block(&mut f.block, rewrites);
 }
 
-fn rewrite_method_calls_in_type(ty: &mut Type, rewrites: &[(String, String, Vec<Type>, String)]) {
+fn rewrite_method_calls_in_type(ty: &mut Type, rewrites: &[Rewrite]) {
     match ty {
-        Type::Struct { type_args, .. } => {
-            for arg in type_args.iter_mut() {
-                rewrite_method_calls_in_type(arg, rewrites);
+        Type::Struct { generic_args, .. } => {
+            for arg in generic_args.iter_mut() {
+                rewrite_method_calls_in_generic_arg(arg, rewrites);
             }
         }
         Type::Array { elem, len } => {
@@ -1297,7 +1411,13 @@ fn rewrite_method_calls_in_type(ty: &mut Type, rewrites: &[(String, String, Vec<
     }
 }
 
-fn rewrite_method_calls_in_expr(e: &mut Expr, rewrites: &[(String, String, Vec<Type>, String)]) {
+fn rewrite_method_calls_in_generic_arg(arg: &mut GenericArg, rewrites: &[Rewrite]) {
+    if let GenericArg::Type(ty) = arg {
+        rewrite_method_calls_in_type(ty, rewrites);
+    }
+}
+
+fn rewrite_method_calls_in_expr(e: &mut Expr, rewrites: &[Rewrite]) {
     match e {
         Expr::FnCall { path, params: _ } => {
             // The rewrite targets a matched (ty, method) call: the path is
@@ -1308,28 +1428,17 @@ fn rewrite_method_calls_in_expr(e: &mut Expr, rewrites: &[(String, String, Vec<T
                 FnPath::TypeMethod {
                     ty,
                     method,
-                    method_type_args,
-                    method_const_args,
-                    type_args,
+                    struct_args,
+                    method_args,
                     ..
                 } => {
                     let instance_name = rewrites
                         .iter()
-                        .find(|(spec_ty, spec_method, spec_args, _)| {
-                            // The substituted method args are part of the
-                            // match: one shipped body may call the same
-                            // method with two different mappings, and
-                            // matching on (ty, method) alone would rewrite
-                            // both call sites to the first instance.
-                            spec_ty == ty
-                                && spec_method == method
-                                && spec_args == &*method_type_args
-                        })
-                        .map(|(_, _, _, instance_name)| instance_name.clone());
+                        .find(|rewrite| rewrite.matches_call(ty, method, method_args))
+                        .map(|rewrite| rewrite.instance_name.clone());
                     if instance_name.is_some() {
-                        method_type_args.clear();
-                        method_const_args.clear();
-                        type_args.clear();
+                        struct_args.clear();
+                        method_args.clear();
                     }
                     instance_name
                 }
@@ -1338,12 +1447,12 @@ fn rewrite_method_calls_in_expr(e: &mut Expr, rewrites: &[(String, String, Vec<T
             if let Some(instance_name) = rewrite {
                 *path = FnPath::Ident {
                     name: instance_name,
-                    type_args: Vec::new(),
+                    generic_args: Vec::new(),
                 };
             }
-            if let FnPath::TypeMethod { type_args, .. } = path {
-                for ta in type_args.iter_mut() {
-                    rewrite_method_calls_in_type(ta, rewrites);
+            if let FnPath::TypeMethod { struct_args, .. } = path {
+                for ta in struct_args.iter_mut() {
+                    rewrite_method_calls_in_generic_arg(ta, rewrites);
                 }
             }
         }
@@ -1389,16 +1498,13 @@ fn rewrite_method_calls_in_expr(e: &mut Expr, rewrites: &[(String, String, Vec<T
     }
 }
 
-fn rewrite_method_calls_in_block(
-    block: &mut Block,
-    rewrites: &[(String, String, Vec<Type>, String)],
-) {
+fn rewrite_method_calls_in_block(block: &mut Block, rewrites: &[Rewrite]) {
     for stmt in &mut block.stmts {
         rewrite_method_calls_in_stmt(stmt, rewrites);
     }
 }
 
-fn rewrite_method_calls_in_stmt(stmt: &mut Stmt, rewrites: &[(String, String, Vec<Type>, String)]) {
+fn rewrite_method_calls_in_stmt(stmt: &mut Stmt, rewrites: &[Rewrite]) {
     match stmt {
         Stmt::Local(l) => {
             if let Some(ty) = &mut l.ty {
@@ -1444,7 +1550,7 @@ fn rewrite_method_calls_in_stmt(stmt: &mut Stmt, rewrites: &[(String, String, Ve
     }
 }
 
-fn rewrite_method_calls_in_if(i: &mut StmtIf, rewrites: &[(String, String, Vec<Type>, String)]) {
+fn rewrite_method_calls_in_if(i: &mut StmtIf, rewrites: &[Rewrite]) {
     rewrite_method_calls_in_expr(&mut i.condition, rewrites);
     rewrite_method_calls_in_block(&mut i.then_block, rewrites);
     match &mut i.else_branch {
@@ -1454,18 +1560,298 @@ fn rewrite_method_calls_in_if(i: &mut StmtIf, rewrites: &[(String, String, Vec<T
     }
 }
 
+// ===== Deferred-call resolution (runtime same-module resolver) =====
+//
+// The runtime resolver walks an assembled module and rewrites the
+// generic free-function calls the macro deferred to it (`axis_mul::<D>`
+// inside an instantiated generic entry point). The traversal is
+// callback-driven, mirroring how [`rewrite_method_calls`] pairs a spec
+// list with this same walk shape: the IR crate owns the recursion, the
+// caller owns the per-call resolution (consts-map binding, template
+// lookup, instance stamping, dedup) and returns the instance fn name.
+
+/// Rewrite every surviving generic `FnPath::Ident` call site in `items`
+/// through `resolve`. A call site qualifies when its argument list is
+/// non-empty: concrete calls arrive already rewritten to plain instance
+/// names, method-turbofish calls belong to the method-dependency
+/// machinery, and dependency-recorded call sites inside stamped
+/// instance chunks are resolved by that machinery (their substituted
+/// arguments compose the stamped instance name at render time). The
+/// only calls still carrying arguments at resolution time are the
+/// same-module free-fn template calls the macro could neither key nor
+/// stamp: a const-param slot is a runtime-resolver-owned value.
+///
+/// The callback receives the callee base name and the call's argument
+/// list and returns the instance fn name, whose ident replaces the
+/// call's name with the argument list cleared. Errors surface loud,
+/// verbatim, as the `Err` half of the callback's own `Result`.
+pub fn resolve_free_fn_calls<F>(items: &mut [Item], resolve: &mut F) -> Result<(), String>
+where
+    F: FnMut(&str, &[GenericArg]) -> Result<String, String>,
+{
+    for item in items {
+        resolve_free_fn_calls_in_item(item, resolve)?;
+    }
+    Ok(())
+}
+
+fn resolve_free_fn_calls_in_item<F>(item: &mut Item, resolve: &mut F) -> Result<(), String>
+where
+    F: FnMut(&str, &[GenericArg]) -> Result<String, String>,
+{
+    match item {
+        Item::Fn(f) => resolve_free_fn_calls_in_fn(f, resolve),
+        Item::Impl(i) => {
+            for ii in &mut i.items {
+                if let ImplItem::Fn(f) = ii {
+                    resolve_free_fn_calls_in_fn(f, resolve)?;
+                }
+            }
+            Ok(())
+        }
+        Item::Struct(s) => {
+            for field in &mut s.fields {
+                resolve_free_fn_calls_in_type(&mut field.ty, resolve)?;
+            }
+            Ok(())
+        }
+        Item::Const(c) => resolve_free_fn_calls_in_expr(&mut c.expr, resolve),
+        Item::Uniform(u) => resolve_free_fn_calls_in_type(&mut u.ty, resolve),
+        Item::Storage(s) => resolve_free_fn_calls_in_type(&mut s.ty, resolve),
+        Item::Workgroup(w) => resolve_free_fn_calls_in_type(&mut w.ty, resolve),
+        Item::Sampler(sa) => resolve_free_fn_calls_in_type(&mut sa.ty, resolve),
+        Item::Texture(tx) => resolve_free_fn_calls_in_type(&mut tx.ty, resolve),
+        Item::Enum(_) => Ok(()),
+    }
+}
+fn resolve_free_fn_calls_in_fn<F>(f: &mut ItemFn, resolve: &mut F) -> Result<(), String>
+where
+    F: FnMut(&str, &[GenericArg]) -> Result<String, String>,
+{
+    for arg in &mut f.inputs {
+        resolve_free_fn_calls_in_type(&mut arg.ty, resolve)?;
+    }
+    if let ReturnType::Type { ty, .. } = &mut f.return_type {
+        resolve_free_fn_calls_in_type(ty, resolve)?;
+    }
+    resolve_free_fn_calls_in_block(&mut f.block, resolve)
+}
+
+fn resolve_free_fn_calls_in_type<F>(ty: &mut Type, resolve: &mut F) -> Result<(), String>
+where
+    F: FnMut(&str, &[GenericArg]) -> Result<String, String>,
+{
+    match ty {
+        Type::Struct { generic_args, .. } => {
+            for arg in generic_args.iter_mut() {
+                resolve_free_fn_calls_in_generic_arg(arg, resolve)?;
+            }
+        }
+        Type::Array { elem, len } => {
+            resolve_free_fn_calls_in_type(elem, resolve)?;
+            resolve_free_fn_calls_in_expr(len, resolve)?;
+        }
+        Type::RuntimeArray { elem } | Type::Atomic { elem } => {
+            resolve_free_fn_calls_in_type(elem, resolve)?;
+        }
+        Type::Ptr { elem, .. } | Type::Phantom { elem } => {
+            resolve_free_fn_calls_in_type(elem, resolve)?;
+        }
+        Type::AssocType { ty: inner, .. } => resolve_free_fn_calls_in_type(inner, resolve)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn resolve_free_fn_calls_in_generic_arg<F>(
+    arg: &mut GenericArg,
+    resolve: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, &[GenericArg]) -> Result<String, String>,
+{
+    if let GenericArg::Type(ty) = arg {
+        resolve_free_fn_calls_in_type(ty, resolve)?;
+    }
+    Ok(())
+}
+
+fn resolve_free_fn_calls_in_expr<F>(e: &mut Expr, resolve: &mut F) -> Result<(), String>
+where
+    F: FnMut(&str, &[GenericArg]) -> Result<String, String>,
+{
+    match e {
+        Expr::FnCall { path, params } => {
+            match path {
+                FnPath::Ident { name, generic_args } => {
+                    if !generic_args.is_empty() {
+                        let instance = resolve(name, generic_args)?;
+                        // Rewrite in place through the path borrow: the
+                        // instance name replaces the callee and every
+                        // argument slot is cleared, exactly the shape a
+                        // macro-time rewrite produces.
+                        *name = instance;
+                        generic_args.clear();
+                    }
+                }
+                FnPath::TypeMethod {
+                    ty,
+                    method,
+                    struct_args,
+                    method_args,
+                    ..
+                } => {
+                    if !struct_args.is_empty() || !method_args.is_empty() {
+                        return Err(format!(
+                            "generic method call '{}::{}::<...>' cannot be resolved by the \
+                             runtime resolver: method calls from generic entry points must be \
+                             concretized at macro time or moved into a template body recorded as \
+                             a method dependency",
+                            ty, method
+                        ));
+                    }
+                }
+            }
+            for p in params {
+                resolve_free_fn_calls_in_expr(p, resolve)?;
+            }
+        }
+        Expr::Array { elems } => {
+            for elem in elems.iter_mut() {
+                resolve_free_fn_calls_in_expr(elem, resolve)?;
+            }
+        }
+        Expr::Paren(inner) | Expr::Reference(inner) => {
+            resolve_free_fn_calls_in_expr(inner, resolve)?
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            resolve_free_fn_calls_in_expr(lhs, resolve)?;
+            resolve_free_fn_calls_in_expr(rhs, resolve)?;
+        }
+        Expr::Unary { expr, .. } => resolve_free_fn_calls_in_expr(expr, resolve)?,
+        Expr::ArrayIndexing { lhs, index } => {
+            resolve_free_fn_calls_in_expr(lhs, resolve)?;
+            resolve_free_fn_calls_in_expr(index, resolve)?;
+        }
+        Expr::Swizzle { lhs, params, .. } => {
+            resolve_free_fn_calls_in_expr(lhs, resolve)?;
+            if let Some(args) = params {
+                for arg in args.iter_mut() {
+                    resolve_free_fn_calls_in_expr(arg, resolve)?;
+                }
+            }
+        }
+        Expr::Cast { lhs, ty } => {
+            resolve_free_fn_calls_in_expr(lhs, resolve)?;
+            resolve_free_fn_calls_in_type(ty, resolve)?;
+        }
+        Expr::Struct { fields, .. } => {
+            for field in fields.iter_mut() {
+                resolve_free_fn_calls_in_expr(&mut field.expr, resolve)?;
+            }
+        }
+        Expr::ZeroValueArray { elem_type, len } => {
+            resolve_free_fn_calls_in_type(elem_type, resolve)?;
+            resolve_free_fn_calls_in_expr(len, resolve)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn resolve_free_fn_calls_in_block<F>(block: &mut Block, resolve: &mut F) -> Result<(), String>
+where
+    F: FnMut(&str, &[GenericArg]) -> Result<String, String>,
+{
+    for stmt in &mut block.stmts {
+        resolve_free_fn_calls_in_stmt(stmt, resolve)?;
+    }
+    Ok(())
+}
+
+fn resolve_free_fn_calls_in_stmt<F>(stmt: &mut Stmt, resolve: &mut F) -> Result<(), String>
+where
+    F: FnMut(&str, &[GenericArg]) -> Result<String, String>,
+{
+    match stmt {
+        Stmt::Local(l) => {
+            if let Some(ty) = &mut l.ty {
+                resolve_free_fn_calls_in_type(ty, resolve)?;
+            }
+            if let Some(init) = &mut l.init {
+                resolve_free_fn_calls_in_expr(init, resolve)?;
+            }
+        }
+        Stmt::Const(c) => resolve_free_fn_calls_in_expr(&mut c.expr, resolve)?,
+        Stmt::Assignment { lhs, rhs } => {
+            resolve_free_fn_calls_in_expr(lhs, resolve)?;
+            resolve_free_fn_calls_in_expr(rhs, resolve)?;
+        }
+        Stmt::CompoundAssignment { lhs, rhs, .. } => {
+            resolve_free_fn_calls_in_expr(lhs, resolve)?;
+            resolve_free_fn_calls_in_expr(rhs, resolve)?;
+        }
+        Stmt::While { condition, body } => {
+            resolve_free_fn_calls_in_expr(condition, resolve)?;
+            resolve_free_fn_calls_in_block(body, resolve)?;
+        }
+        Stmt::Loop { body } => resolve_free_fn_calls_in_block(body, resolve)?,
+        Stmt::Expr { expr, .. } => resolve_free_fn_calls_in_expr(expr, resolve)?,
+        Stmt::If(i) => resolve_free_fn_calls_in_if(i, resolve)?,
+        Stmt::Return(Option::Some(e)) => resolve_free_fn_calls_in_expr(e, resolve)?,
+        Stmt::For(f) => {
+            if let Some(ty) = &mut f.var_ty {
+                resolve_free_fn_calls_in_type(ty, resolve)?;
+            }
+            resolve_free_fn_calls_in_expr(&mut f.from, resolve)?;
+            resolve_free_fn_calls_in_expr(&mut f.to, resolve)?;
+            resolve_free_fn_calls_in_block(&mut f.body, resolve)?;
+        }
+        Stmt::Switch(sw) => {
+            resolve_free_fn_calls_in_expr(&mut sw.selector, resolve)?;
+            for arm in &mut sw.arms {
+                resolve_free_fn_calls_in_block(&mut arm.body, resolve)?;
+            }
+        }
+        Stmt::Block(b) => resolve_free_fn_calls_in_block(b, resolve)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn resolve_free_fn_calls_in_if<F>(i: &mut StmtIf, resolve: &mut F) -> Result<(), String>
+where
+    F: FnMut(&str, &[GenericArg]) -> Result<String, String>,
+{
+    resolve_free_fn_calls_in_expr(&mut i.condition, resolve)?;
+    resolve_free_fn_calls_in_block(&mut i.then_block, resolve)?;
+    match &mut i.else_branch {
+        Some(ElseBranch::Block(b)) => resolve_free_fn_calls_in_block(b, resolve)?,
+        Some(ElseBranch::If(inner)) => resolve_free_fn_calls_in_if(inner, resolve)?,
+        None => {}
+    }
+    Ok(())
+}
+
+fn ref_generic_arg(arg: &GenericArg, t: &HashSet<String>) -> Option<UnresolvedTemplateRef> {
+    match arg {
+        GenericArg::Type(ty) => ref_type(ty, t),
+        GenericArg::Const(_) => None,
+    }
+}
+
 fn ref_type(ty: &Type, t: &HashSet<String>) -> Option<UnresolvedTemplateRef> {
     match ty {
-        Type::Struct { name, type_args } => {
+        Type::Struct { name, generic_args } => {
             if t.contains(name.as_str()) {
                 return Some(UnresolvedTemplateRef {
                     template: name.to_string(),
                     member: None,
-                    has_type_args: !type_args.is_empty(),
+                    has_type_args: !generic_args.is_empty(),
                 });
             }
-            for ta in type_args {
-                if let Some(o) = ref_type(ta, t) {
+            for arg in generic_args {
+                if let Some(o) = ref_generic_arg(arg, t) {
                     return Some(o);
                 }
             }
@@ -1514,8 +1900,8 @@ fn ref_expr(e: &Expr, t: &HashSet<String>) -> Option<UnresolvedTemplateRef> {
         Expr::Cast { lhs, ty } => ref_expr(lhs, t).or_else(|| ref_type(ty, t)),
         Expr::FnCall { path, params } => {
             let direct = match path {
-                FnPath::Ident { name, type_args }
-                    if type_args.is_empty() && t.contains(name.as_str()) =>
+                FnPath::Ident { name, generic_args }
+                    if generic_args.is_empty() && t.contains(name.as_str()) =>
                 {
                     Some(UnresolvedTemplateRef {
                         template: name.clone(),
@@ -1526,23 +1912,29 @@ fn ref_expr(e: &Expr, t: &HashSet<String>) -> Option<UnresolvedTemplateRef> {
                 FnPath::TypeMethod {
                     ty,
                     method,
-                    method_type_args,
+                    // TODO: aren't we missing method_args here?
+                    struct_args,
                     ..
                 } if t.contains(ty.as_str()) => Some(UnresolvedTemplateRef {
                     template: ty.clone(),
                     member: Some(method.clone()),
-                    has_type_args: !method_type_args.is_empty(),
+                    has_type_args: !struct_args.is_empty(),
                 }),
                 _ => None,
             };
             direct
                 .or_else(|| match path {
-                    FnPath::Ident { type_args, .. } => {
-                        type_args.iter().find_map(|ta| ref_type(ta, t))
+                    FnPath::Ident { generic_args, .. } => {
+                        generic_args.iter().find_map(|ta| ref_generic_arg(ta, t))
                     }
-                    FnPath::TypeMethod { type_args, .. } => {
-                        type_args.iter().find_map(|ta| ref_type(ta, t))
-                    }
+                    FnPath::TypeMethod {
+                        struct_args,
+                        method_args,
+                        ..
+                    } => struct_args
+                        .iter()
+                        .chain(method_args.iter())
+                        .find_map(|ta| ref_generic_arg(ta, t)),
                 })
                 .or_else(|| params.iter().find_map(|p| ref_expr(p, t)))
         }

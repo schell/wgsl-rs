@@ -1151,8 +1151,102 @@ impl PackParamKind {
     }
 }
 
+/// A generic turbofish argument.
+#[derive(Clone, Debug)]
+pub enum GenericArg {
+    Type(Type),
+    Const { arg: ir::ConstArg, span: Span },
+}
+
+impl GenericArg {
+    pub fn as_const(&self) -> Option<&ir::ConstArg> {
+        if let GenericArg::Const { arg, span: _ } = self {
+            Some(arg)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_type(&self) -> Option<&Type> {
+        if let GenericArg::Type(ty) = self {
+            Some(ty)
+        } else {
+            None
+        }
+    }
+
+    /// Returns true if the argument is deferred: a type parameter or
+    /// const-generic parameter — including one nested inside a type
+    /// argument (`Grid<D>` inside a turbofish, or `foo::<[u32; D]>`'s
+    /// ident length, whose identifier carries the encoded
+    /// entry-point const-slot shape after body renaming).
+    pub fn is_symbolic(&self) -> bool {
+        match self {
+            GenericArg::Type(ty) => ty.has_symbolic_slots(),
+            GenericArg::Const {
+                arg: ir::ConstArg::Param(_),
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+
+    /// Parse a `syn::Type` into a WGSL `Type`, using the given context to
+    /// resolve type parameter names.
+    pub fn parse(arg: &syn::GenericArgument, ctx: &ParseContext) -> Result<Self, Error> {
+        match arg {
+            // A bare identifier naming a declared const param of the
+            // enclosing fn/entry point buckets as a const slot, not a
+            // type: left to `Type::parse` it would fall into the struct
+            // fallback and mint `Type::Struct { ident: "D" }` (the
+            // free-fn const-generic call bug). The positional encoding
+            // mirrors the body-ident rename in `Expr::Ident`: entry-point
+            // params arrive as `{fn}_c{i}`, plain fn params keep their
+            // source name.
+            syn::GenericArgument::Type(syn::Type::Path(type_path))
+                if type_path.qself.is_none()
+                    && type_path.path.segments.len() == 1
+                    && type_path.path.segments[0].arguments.is_none()
+                    && {
+                        let name = type_path.path.segments[0].ident.to_string();
+                        ctx.const_params.contains(&name)
+                            || ctx.const_param_renames.contains_key(&name)
+                    } =>
+            {
+                let ident = &type_path.path.segments[0].ident;
+                Ok(GenericArg::Const {
+                    arg: ir::ConstArg::Param(ctx.encode_const_param(&ident.to_string())),
+                    span: ident.span(),
+                })
+            }
+            syn::GenericArgument::Type(ty) => Ok(GenericArg::Type(Type::parse(ty, ctx)?)),
+            syn::GenericArgument::Const(expr) => Ok(GenericArg::Const {
+                arg: ir::ConstArg::Value(eval_const_value(expr)?),
+                span: expr.span(),
+            }),
+            other => UnsupportedSnafu {
+                span: other.span(),
+                note: "only type and const arguments are supported in this position",
+            }
+            .fail(),
+        }
+    }
+
+    /// Parse a vector of turbofish arguments.
+    pub fn parse_args<'a>(
+        args: impl Iterator<Item = &'a syn::GenericArgument>,
+        ctx: &ParseContext,
+    ) -> Result<Vec<Self>, Error> {
+        let mut generic_args = vec![];
+        for a in args {
+            generic_args.push(Self::parse(a, ctx)?);
+        }
+        Ok(generic_args)
+    }
+}
+
 /// Types.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 #[allow(clippy::enum_variant_names)]
 pub enum Type {
     /// Concrete scalar types:
@@ -1218,15 +1312,15 @@ pub enum Type {
     /// Struct type: eg. `MyStruct` or generic struct instantiation like
     /// `Pair<f32>`.
     ///
-    /// `type_args` is empty for non-generic struct types. For generic struct
-    /// types, it contains the concrete type arguments (e.g., `[f32]` for
-    /// `Pair<f32>`). `const_args` carries concrete [`ir::ConstValue`]s for
-    /// any const generic arguments (e.g., `[4]` for `Grid::<4>`); it is
-    /// empty for type-only generics or non-generic structs.
+    /// `generic_args` is the merged positional argument list, empty for
+    /// non-generic struct types: `Type` elements carry the type arguments
+    /// (e.g., `[f32]` for `Pair<f32>`), and `Const` elements carry the
+    /// const arguments — concrete [`ir::ConstValue`]s, or `Param`s naming
+    /// an enclosing const param (e.g., `Grid::<D>` inside a template
+    /// body, resolver-owned and bound at runtime).
     Struct {
         ident: Ident,
-        type_args: Vec<Type>,
-        const_args: Vec<ir::ConstValue>,
+        generic_args: Vec<GenericArg>,
     },
 
     /// Pointer type: ptr<address_space, T>
@@ -1444,7 +1538,62 @@ fn scan_for_builtin_const_usage(module: &mut ItemMod) -> bool {
     scan.used || scan.has_stmt_macro
 }
 
+/// Whether an identifier carries the encoded entry-point const-slot
+/// shape (`{fn}_c{i}`): a trailing digit run after `_c`, with at least
+/// one function-prefix character. The encode/consts-map keying owns
+/// this namespace (the same accepted-collision class as the
+/// `foo_true`/`clamp_n4` mangling edges), so a module constant only
+/// false-positives if the user named it `*_c{digits}`.
+fn is_encoded_const_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    name.len() > trimmed.len() && trimmed.ends_with("_c") && trimmed.len() > 2
+}
+
+/// Whether an expression references any encoded const-slot identifier
+/// (array-length trees reach arithmetic over lengths).
+fn expr_has_encoded_ident(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(name) => is_encoded_const_name(&name.to_string()),
+        Expr::Binary { lhs, rhs, .. } => expr_has_encoded_ident(lhs) || expr_has_encoded_ident(rhs),
+        Expr::Paren { inner, .. } => expr_has_encoded_ident(inner),
+        Expr::Unary { expr, .. } => expr_has_encoded_ident(expr),
+        _ => false,
+    }
+}
+
 impl Type {
+    /// Whether the type carries a deferred slot anywhere: a
+    /// [`Type::TypeParam`], a `ConstArg::Param` nested in struct
+    /// turbofish, or an identifier with the encoded entry-point
+    /// const-slot shape (`{fn}_c{i}`) in an array length — the shapes a
+    /// resolver-owned turbofish argument presents after body renaming
+    /// (`[u32; D]` inside an entry body renders its length as the
+    /// encoded ident). A plain module-constant length (no encoded shape)
+    /// is NOT deferred: it is fully concrete at macro time.
+    pub fn has_symbolic_slots(&self) -> bool {
+        match self {
+            Type::TypeParam { .. } => true,
+            Type::Array { elem, len, .. } => {
+                elem.has_symbolic_slots()
+                    || match len.as_ref() {
+                        Expr::Ident(name) => is_encoded_const_name(&name.to_string()),
+                        Expr::Binary { lhs, rhs, .. } => {
+                            expr_has_encoded_ident(lhs) || expr_has_encoded_ident(rhs)
+                        }
+                        Expr::Paren { inner, .. } => expr_has_encoded_ident(inner),
+                        _ => false,
+                    }
+            }
+            Type::RuntimeArray { elem, .. } => elem.has_symbolic_slots(),
+            Type::Atomic { elem, .. } => elem.has_symbolic_slots(),
+            Type::Ptr { elem, .. } => elem.has_symbolic_slots(),
+            Type::Phantom { elem, .. } => elem.has_symbolic_slots(),
+            Type::AssocType { ty, .. } => ty.has_symbolic_slots(),
+            Type::Struct { generic_args, .. } => generic_args.iter().any(GenericArg::is_symbolic),
+            _ => false,
+        }
+    }
+
     /// Parse a `syn::Type` into a WGSL `Type`, using the given context to
     /// resolve type parameter names.
     pub fn parse(ty: &syn::Type, ctx: &ParseContext) -> Result<Self, Error> {
@@ -1675,8 +1824,7 @@ impl Type {
                                 // We assume this is a struct
                                 Type::Struct {
                                     ident: ident.clone(),
-                                    type_args: vec![],
-                                    const_args: vec![],
+                                    generic_args: vec![],
                                 }
                             }
                         }
@@ -2004,34 +2152,15 @@ impl Type {
                     } else {
                         // Not a known builtin — treat as a generic struct
                         // instantiation (e.g., `Pair<f32>`, `Wrapper<i32,
-                        // u32>`, `Grid<u32, 4>`).
-                        let mut type_args = Vec::new();
-                        let mut const_args = Vec::new();
-                        for arg in args {
-                            match arg {
-                                syn::GenericArgument::Type(ty) => {
-                                    type_args.push(Type::parse(ty, ctx)?);
-                                }
-                                syn::GenericArgument::Const(expr) => {
-                                    let n = eval_const_arg(expr)?;
-                                    const_args.push(n);
-                                }
-                                other => {
-                                    return UnsupportedSnafu {
-                                        span: other.span(),
-                                        note: format!(
-                                            "unsupported generic argument '{}' on struct type",
-                                            other.into_token_stream()
-                                        ),
-                                    }
-                                    .fail();
-                                }
-                            }
-                        }
+                        // u32>`, `Grid<u32, 4>`). The mixed positional
+                        // list buckets per argument: bare const-param
+                        // idents become `Const`/`Param` slots (the
+                        // struct-turbofish counterpart of fn-turbofish
+                        // const args), literals become `Const`/`Value`.
+                        let generic_args = GenericArg::parse_args(args.iter(), ctx)?;
                         Ok(Type::Struct {
                             ident: ident.clone(),
-                            type_args,
-                            const_args,
+                            generic_args,
                         })
                     }
                 }
@@ -2296,7 +2425,7 @@ fn extract_zero_value_scalar_type(expr: &syn::Expr, span: Span) -> Result<Type, 
 
 /// A binary operator: `+` `-` `*` `/` `%` `==` `!=` `<` `<=` `>` `>=` `&&` `||`
 /// `&` `|` `^` `<<` `>>`.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum BinOp {
     // Arithmetic
     Add(Token![+]),
@@ -2454,7 +2583,7 @@ fn is_compound_assign_op(op: &syn::BinOp) -> bool {
 }
 
 /// A unary operator: "!" or "-"
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum UnOp {
     Not(Token![!]),
     Neg(Token![-]),
@@ -2480,7 +2609,7 @@ impl TryFrom<&syn::UnOp> for UnOp {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FieldValue {
     pub member: Ident,
     pub colon_token: Option<Token![:]>,
@@ -2516,10 +2645,13 @@ impl FieldValue {
 /// A function path - either a simple identifier or a type-qualified path.
 ///
 /// Used in function calls to support both `foo(args)` and `Type::method(args)`.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum FnPath {
     /// Simple function call: `foo()`
-    Ident(Ident),
+    Ident {
+        ident: Ident,
+        generic_args: Vec<GenericArg>,
+    },
     /// Type-qualified call: `Light::attenuate()`
     ///
     /// This is used for calling methods defined in impl blocks.
@@ -2527,17 +2659,17 @@ pub enum FnPath {
     TypeMethod {
         ty: Ident,
         colon2_token: Token![::],
+        /// Type and const generic arguments from turbofish on the STRUCT
+        /// segment (`Type::<T>::method(...)`).
+        struct_args: Vec<GenericArg>,
         method: Ident,
-        /// Type arguments from turbofish on the METHOD segment
-        /// (`Type::method::<T>(...)`). These instantiate a generic method
-        /// template at call sites; empty for non-generic method calls.
-        /// `type_args`/`const_args` on the surrounding [`Expr::FnCall`]
-        /// carry the *type segment's* arguments (`Struct::<T>::method(..)`),
-        /// keeping the two namespaces distinct for monomorphization.
-        method_type_args: Vec<Type>,
-        /// Const arguments on the method segment (`Type::method::<4>(...)`),
-        /// parallel to [`Expr::FnCall::const_args`] for the type segment.
-        method_const_args: Vec<ir::ConstValue>,
+        /// Type and const generic arguments from turbofish on the METHOD
+        /// segment (`Type::method::<T>(...)`). These instantiate a
+        /// generic method template at call sites; empty for non-generic
+        /// method calls. The struct segment's arguments live in
+        /// `struct_args` above, keeping the two namespaces distinct for
+        /// monomorphization.
+        method_args: Vec<GenericArg>,
         /// The parsed qself type when this path came from `<T>::method()`
         /// syntax (`None` for plain `Type::method()` paths). Retained so
         /// monomorphization can substitute type parameters *structurally*
@@ -2550,7 +2682,7 @@ pub enum FnPath {
 }
 
 /// WGSL expressions.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum Expr {
     /// A literal value.
     Lit(Lit),
@@ -2603,30 +2735,21 @@ pub enum Expr {
     /// Generic calls use turbofish: `foo::<f32>(args)`.
     FnCall {
         path: FnPath,
-        /// Concrete type arguments from turbofish syntax (e.g., `foo::<f32,
-        /// u32>`). Empty for non-generic calls.
-        type_args: Vec<Type>,
-        /// Concrete const arguments from turbofish syntax (e.g.,
-        /// `foo::<4>` for a `const N: u32` parameter, or `foo::<true>`
-        /// for a `const B: bool` parameter). Empty for non-const-generic
-        /// calls. Values are [`ir::ConstValue`]s (integer, possibly
-        /// negative, or bool) parsed at macro time.
-        const_args: Vec<ir::ConstValue>,
         paren_token: syn::token::Paren,
         params: syn::punctuated::Punctuated<Expr, syn::Token![,]>,
     },
     /// Struct constructor.
     ///
-    /// `type_args` carries concrete type arguments for generic struct
-    /// construction (e.g., `Pair::<f32> { ... }`). `const_args` carries
-    /// concrete [`ir::ConstValue`]s for any const generic arguments
-    /// (e.g., `Grid::<4> { ... }`). Both are empty for non-generic
-    /// structs. After monomorphization, the ident is rewritten to the
-    /// mangled name and both args vecs are cleared.
+    /// `generic_args` is the merged positional argument list for generic
+    /// struct construction: `Type` elements carry the type arguments
+    /// (e.g., `Pair::<f32> { ... }`), `Const` elements carry the const
+    /// arguments (`Grid::<4> { ... }`, or a resolver-owned `Param` naming
+    /// an enclosing const param). Empty for non-generic structs. After
+    /// monomorphization, the ident is rewritten to the mangled name and
+    /// the list is cleared.
     Struct {
         ident: Ident,
-        type_args: Vec<Type>,
-        const_args: Vec<ir::ConstValue>,
+        generic_args: Vec<GenericArg>,
         brace_token: syn::token::Brace,
         fields: syn::punctuated::Punctuated<FieldValue, syn::Token![,]>,
     },
@@ -2803,30 +2926,10 @@ impl Expr {
                             // exactly what the qualified-self form
                             // (`<Id<T>>::NONE`) produces and the two are
                             // interchangeable downstream (wgsl-rs#240).
-                            let mut type_args = Vec::new();
-                            let mut const_args = Vec::new();
-                            for arg in &angle_args.args {
-                                match arg {
-                                    syn::GenericArgument::Type(ty) => {
-                                        type_args.push(Type::parse(ty, ctx)?);
-                                    }
-                                    syn::GenericArgument::Const(expr) => {
-                                        const_args.push(eval_const_arg(expr)?);
-                                    }
-                                    other => {
-                                        return UnsupportedSnafu {
-                                            span: other.span(),
-                                            note: "only type and const arguments are supported in \
-                                                   type paths",
-                                        }
-                                        .fail();
-                                    }
-                                }
-                            }
+                            let generic_args = GenericArg::parse_args(angle_args.args.iter(), ctx)?;
                             let qself_ty = Type::Struct {
                                 ident: ty_seg.ident.clone(),
-                                type_args,
-                                const_args,
+                                generic_args,
                             };
                             let mangled = mangle_type(&qself_ty)?;
                             Self::TypePath {
@@ -3039,8 +3142,7 @@ impl Expr {
             }) => match func.as_ref() {
                 syn::Expr::Path(expr_path) => {
                     let syn_path = &expr_path.path;
-                    let (fn_path, type_args, const_args) = if let Some(q) = expr_path.qself.as_ref()
-                    {
+                    let fn_path = if let Some(q) = expr_path.qself.as_ref() {
                         // Qualified-self call: `<T>::method(args)` (e.g.
                         // `<[u32; 4]>::zero()`). The qself type is mangled
                         // into the same ident used for impl-block self-types,
@@ -3065,48 +3167,32 @@ impl Expr {
                             }
                             .fail();
                         }
-                        (
-                            FnPath::TypeMethod {
-                                ty,
-                                colon2_token: Token![::](seg.ident.span()),
-                                method: seg.ident.clone(),
-                                method_type_args: Vec::new(),
-                                method_const_args: Vec::new(),
-                                qself_ty: Some(qself_ty),
-                            },
-                            vec![],
-                            vec![],
-                        )
+                        FnPath::TypeMethod {
+                            ty,
+                            colon2_token: Token![::](seg.ident.span()),
+                            method: seg.ident.clone(),
+                            struct_args: Vec::new(),
+                            method_args: Vec::new(),
+                            qself_ty: Some(qself_ty),
+                        }
                     } else if syn_path.segments.len() == 1 {
                         let seg = &syn_path.segments[0];
                         match &seg.arguments {
                             syn::PathArguments::None => {
                                 // Simple function call: foo(args)
-                                (FnPath::Ident(seg.ident.clone()), vec![], vec![])
+                                FnPath::Ident {
+                                    ident: seg.ident.clone(),
+                                    generic_args: vec![],
+                                }
                             }
                             syn::PathArguments::AngleBracketed(angle_args) => {
                                 // Turbofish call: foo::<T1, T2, 4>(args)
-                                let mut ta = Vec::new();
-                                let mut ca = Vec::new();
-                                for arg in &angle_args.args {
-                                    match arg {
-                                        syn::GenericArgument::Type(ty) => {
-                                            ta.push(Type::parse(ty, ctx)?);
-                                        }
-                                        syn::GenericArgument::Const(expr) => {
-                                            ca.push(eval_const_arg(expr)?);
-                                        }
-                                        other => {
-                                            return UnsupportedSnafu {
-                                                span: other.span(),
-                                                note: "only type and const arguments are \
-                                                       supported in turbofish",
-                                            }
-                                            .fail();
-                                        }
-                                    }
+                                let generic_args =
+                                    GenericArg::parse_args(angle_args.args.iter(), ctx)?;
+                                FnPath::Ident {
+                                    ident: seg.ident.clone(),
+                                    generic_args,
                                 }
-                                (FnPath::Ident(seg.ident.clone()), ta, ca)
                             }
                             other => {
                                 return UnsupportedSnafu {
@@ -3117,37 +3203,21 @@ impl Expr {
                             }
                         }
                     } else if syn_path.segments.len() == 2 {
-                        // Type::method call: Light::attenuate(args)
-                        // or generic struct method: Pair::<f32>::first(args)
+                        // Type::method call:
+                        // * Light::attenuate(args) ^1     ^2
+                        // * Pair::<f32>::first(args) ^1           ^2
+                        // * Pair::<f32>::first<4>(args) ^1           ^2
                         let ty = syn_path.segments[0].ident.clone();
                         let method = syn_path.segments[1].ident.clone();
 
-                        // Extract type and const args from the first segment
+                        // Extract generic args from the first segment
                         // (the type) for generic struct method calls like
                         // Pair::<f32>::first() or Grid::<4>::first().
-                        let mut type_args = Vec::new();
-                        let mut const_args = Vec::new();
+                        let mut struct_args = vec![];
                         if let syn::PathArguments::AngleBracketed(angle_args) =
                             &syn_path.segments[0].arguments
                         {
-                            for arg in &angle_args.args {
-                                match arg {
-                                    syn::GenericArgument::Type(ty) => {
-                                        type_args.push(Type::parse(ty, ctx)?);
-                                    }
-                                    syn::GenericArgument::Const(expr) => {
-                                        const_args.push(eval_const_arg(expr)?);
-                                    }
-                                    other => {
-                                        return UnsupportedSnafu {
-                                            span: other.span(),
-                                            note: "only type and const arguments are supported in \
-                                                   type::method paths",
-                                        }
-                                        .fail();
-                                    }
-                                }
-                            }
+                            struct_args = GenericArg::parse_args(angle_args.args.iter(), ctx)?;
                         }
                         // The method segment may carry its own generics:
                         // `MyBindGroup::read::<Vec4f>(...)` instantiates a
@@ -3156,62 +3226,39 @@ impl Expr {
                         // (wgsl-rs 2026-09-22), so a turbofish on a trait
                         // method is unrepresentable. The head type ident
                         // is checked against the module's trait names.
-                        let (method_type_args, method_const_args) =
-                            match &syn_path.segments[1].arguments {
-                                syn::PathArguments::None => (Vec::new(), Vec::new()),
-                                syn::PathArguments::AngleBracketed(angle_args) => {
-                                    if ctx.trait_names.contains(&ty.to_string()) {
-                                        return UnsupportedSnafu {
-                                            span: syn_path.segments[1].arguments.span(),
-                                            note: "generic arguments on a trait method path are \
-                                                   not supported; the trait path is discarded \
-                                                   during transpilation. Call the method on the \
-                                                   type instead, e.g. `<Type>::method()`",
-                                        }
-                                        .fail();
-                                    }
-                                    let mut ta = Vec::new();
-                                    let mut ca = Vec::new();
-                                    for arg in &angle_args.args {
-                                        match arg {
-                                            syn::GenericArgument::Type(ty_arg) => {
-                                                ta.push(Type::parse(ty_arg, ctx)?);
-                                            }
-                                            syn::GenericArgument::Const(expr) => {
-                                                ca.push(eval_const_arg(expr)?);
-                                            }
-                                            other => {
-                                                return UnsupportedSnafu {
-                                                    span: other.span(),
-                                                    note: "only type and const arguments are \
-                                                           supported in turbofish",
-                                                }
-                                                .fail();
-                                            }
-                                        }
-                                    }
-                                    (ta, ca)
-                                }
-                                other => {
+                        let mut method_args = vec![];
+                        match &syn_path.segments[1].arguments {
+                            syn::PathArguments::None => {}
+                            syn::PathArguments::AngleBracketed(angle_args) => {
+                                if ctx.trait_names.contains(&ty.to_string()) {
                                     return UnsupportedSnafu {
-                                        span: other.span(),
-                                        note: "unsupported path arguments on the method segment",
+                                        span: syn_path.segments[1].arguments.span(),
+                                        note: "generic arguments on a trait method path are not \
+                                               supported; the trait path is discarded during \
+                                               transpilation. Call the method on the type \
+                                               instead, e.g. `<Type>::method()`",
                                     }
                                     .fail();
                                 }
-                            };
-                        (
-                            FnPath::TypeMethod {
-                                ty,
-                                colon2_token: Token![::](syn_path.segments[0].ident.span()),
-                                method,
-                                method_type_args,
-                                method_const_args,
-                                qself_ty: None,
-                            },
-                            type_args,
-                            const_args,
-                        )
+                                method_args = GenericArg::parse_args(angle_args.args.iter(), ctx)?;
+                            }
+                            other => {
+                                return UnsupportedSnafu {
+                                    span: other.span(),
+                                    note: "unsupported path arguments on the method segment",
+                                }
+                                .fail();
+                            }
+                        }
+
+                        FnPath::TypeMethod {
+                            ty,
+                            colon2_token: Token![::](syn_path.segments[0].ident.span()),
+                            struct_args,
+                            method,
+                            method_args,
+                            qself_ty: None,
+                        }
                     } else {
                         return UnsupportedSnafu {
                             span: syn_path.span(),
@@ -3223,9 +3270,12 @@ impl Expr {
                     // Binary-operator builtins (cmp_eq / cmp_ne) lower to
                     // infix operators at render time (#164): they must be
                     // called with exactly two arguments and no turbofish.
-                    if let FnPath::Ident(id) = &fn_path
+                    if let FnPath::Ident {
+                        ident: id,
+                        generic_args,
+                    } = &fn_path
                         && crate::builtins::is_operator_builtin(&id.to_string()).is_some()
-                        && (args.len() != 2 || !type_args.is_empty() || !const_args.is_empty())
+                        && (args.len() != 2 || !generic_args.is_empty())
                     {
                         return UnsupportedSnafu {
                             span: id.span(),
@@ -3249,8 +3299,6 @@ impl Expr {
                     }
                     Self::FnCall {
                         path: fn_path,
-                        type_args,
-                        const_args,
                         paren_token,
                         params,
                     }
@@ -3293,33 +3341,13 @@ impl Expr {
                 );
 
                 let struct_ident = segment.ident.clone();
-                let mut type_args = Vec::new();
-                let mut const_args = Vec::new();
+                let mut generic_args = vec![];
                 if let syn::PathArguments::AngleBracketed(syn::AngleBracketedGenericArguments {
                     args,
                     ..
                 }) = &segment.arguments
                 {
-                    for arg in args {
-                        match arg {
-                            syn::GenericArgument::Type(ty) => {
-                                type_args.push(Type::parse(ty, ctx)?);
-                            }
-                            syn::GenericArgument::Const(expr) => {
-                                const_args.push(eval_const_arg(expr)?);
-                            }
-                            other => {
-                                return UnsupportedSnafu {
-                                    span: other.span(),
-                                    note: format!(
-                                        "unsupported generic argument '{}' in struct constructor",
-                                        other.into_token_stream()
-                                    ),
-                                }
-                                .fail();
-                            }
-                        }
-                    }
+                    generic_args = GenericArg::parse_args(args.iter(), ctx)?;
                 }
 
                 let mut parsed_fields = syn::punctuated::Punctuated::new();
@@ -3359,8 +3387,7 @@ impl Expr {
 
                 Expr::Struct {
                     ident: struct_ident,
-                    type_args,
-                    const_args,
+                    generic_args,
                     brace_token: *brace_token,
                     fields: parsed_fields,
                 }
@@ -3553,7 +3580,7 @@ impl Expr {
                 path, paren_token, ..
             } => {
                 let path_span = match path {
-                    FnPath::Ident(ident) => ident.span(),
+                    FnPath::Ident { ident, .. } => ident.span(),
                     FnPath::TypeMethod { ty, .. } => ty.span(),
                 };
                 path_span.join(paren_token.span.join()).unwrap_or(path_span)
@@ -5850,7 +5877,7 @@ fn is_supported_const_param(ty: &syn::Type) -> bool {
 /// type position must be a bare literal or a path, never an arbitrary
 /// expression. We support literals here and reject everything else with
 /// a clear error.
-fn eval_const_arg(expr: &syn::Expr) -> Result<ir::ConstValue, Error> {
+fn eval_const_value(expr: &syn::Expr) -> Result<ir::ConstValue, Error> {
     match expr {
         syn::Expr::Lit(syn::ExprLit { lit, .. }) => match lit {
             syn::Lit::Int(int_lit) => int_lit
@@ -5878,7 +5905,7 @@ fn eval_const_arg(expr: &syn::Expr) -> Result<ir::ConstValue, Error> {
             op: syn::UnOp::Neg(_),
             expr,
             ..
-        }) => match eval_const_arg(expr)? {
+        }) => match eval_const_value(expr)? {
             ir::ConstValue::Int(n) => Ok(ir::ConstValue::Int(-n)),
             ir::ConstValue::Bool(_) => UnsupportedSnafu {
                 span: expr.span(),
@@ -5886,7 +5913,7 @@ fn eval_const_arg(expr: &syn::Expr) -> Result<ir::ConstValue, Error> {
             }
             .fail(),
         },
-        syn::Expr::Paren(syn::ExprParen { expr, .. }) => eval_const_arg(expr),
+        syn::Expr::Paren(syn::ExprParen { expr, .. }) => eval_const_value(expr),
         other => UnsupportedSnafu {
             span: other.span(),
             note: "only integer and bool literals are supported as const generic arguments",
@@ -5911,7 +5938,7 @@ fn parse_pack_const_arg(
             &path.path
         }
         syn::GenericArgument::Const(expr) => {
-            return eval_const_arg(expr).map(PackConstArg::Value);
+            return eval_const_value(expr).map(PackConstArg::Value);
         }
         other => {
             return UnsupportedSnafu {
@@ -6310,8 +6337,6 @@ fn illegal_const_call(expr: &Expr) -> Option<IllegalConstCall> {
         Expr::FnCall {
             path,
             params,
-            type_args: _,
-            const_args: _,
             paren_token: _,
         } => {
             let direct = match path {
@@ -6322,14 +6347,17 @@ fn illegal_const_call(expr: &Expr) -> Option<IllegalConstCall> {
                     call: format!("{}::{}", ty, method),
                     span: method.span(),
                 }),
-                FnPath::Ident(id) => {
-                    let name = id.to_string();
+                FnPath::Ident {
+                    ident,
+                    generic_args: _,
+                } => {
+                    let name = ident.to_string();
                     if is_const_legal_call(&name) {
                         None
                     } else {
                         Some(IllegalConstCall {
                             call: name,
-                            span: id.span(),
+                            span: ident.span(),
                         })
                     }
                 }
@@ -6363,7 +6391,6 @@ fn validate_const_expression(const_ident: &Ident, expr: &Expr) -> Result<(), Err
     }
     Ok(())
 }
-
 
 /// A WGSL "module".
 #[derive(Clone)]
@@ -7452,8 +7479,7 @@ impl ItemImpl {
             ident: base.clone(),
             ty: Type::Struct {
                 ident: base.clone(),
-                type_args: vec![],
-                const_args: vec![],
+                generic_args: vec![],
             },
         };
         for item in &mut self.items {
@@ -7490,8 +7516,10 @@ struct SelfResolution {
 fn self_ty_base_ident(ty: &Type) -> Option<Ident> {
     match ty {
         Type::Struct {
-            ident, type_args, ..
-        } if type_args.is_empty() => Some(ident.clone()),
+            ident,
+            generic_args,
+            ..
+        } if generic_args.is_empty() => Some(ident.clone()),
         Type::Scalar { ident, .. } | Type::Vector { ident, .. } | Type::Matrix { ident, .. } => {
             Some(ident.clone())
         }
@@ -7537,9 +7565,9 @@ fn resolve_self_in_type(r: &SelfResolution, ty: &mut Type) {
         return;
     }
     match ty {
-        Type::Struct { type_args, .. } => {
-            for ta in type_args.iter_mut() {
-                resolve_self_in_type(r, ta);
+        Type::Struct { generic_args, .. } => {
+            for arg in generic_args.iter_mut() {
+                resolve_self_in_generic_arg(r, arg);
             }
         }
         Type::Array { elem, len, .. } => {
@@ -7561,6 +7589,15 @@ fn resolve_self_in_type(r: &SelfResolution, ty: &mut Type) {
         | Type::TextureStorage { .. }
         | Type::ResourcePack { .. }
         | Type::TypeParam { .. } => {}
+    }
+}
+
+fn resolve_self_in_generic_arg(r: &SelfResolution, arg: &mut GenericArg) {
+    match arg {
+        GenericArg::Type(ty) => resolve_self_in_type(r, ty),
+        GenericArg::Const { .. } => {
+            // const generics do not contain self...
+        }
     }
 }
 
@@ -7595,16 +7632,8 @@ fn resolve_self_in_expr(r: &SelfResolution, expr: &mut Expr) {
             resolve_self_in_expr(r, lhs);
             resolve_self_in_type(r, ty);
         }
-        Expr::FnCall {
-            path,
-            type_args,
-            params,
-            ..
-        } => {
+        Expr::FnCall { path, params, .. } => {
             resolve_self_in_fn_path(r, path);
-            for ta in type_args.iter_mut() {
-                resolve_self_in_type(r, ta);
-            }
             for param in params.iter_mut() {
                 resolve_self_in_expr(r, param);
             }
@@ -7627,7 +7656,7 @@ fn resolve_self_in_expr(r: &SelfResolution, expr: &mut Expr) {
 
 fn resolve_self_in_fn_path(r: &SelfResolution, path: &mut FnPath) {
     match path {
-        FnPath::Ident(ident) => maybe_replace_self(r, ident),
+        FnPath::Ident { ident, .. } => maybe_replace_self(r, ident),
         FnPath::TypeMethod { ty, .. } => maybe_replace_self(r, ty),
     }
 }
@@ -8361,7 +8390,6 @@ mod test {
         }
     }
 
-
     #[test]
     fn parse_workgroup_size_1d() {
         let args: WorkgroupSizeArgs = syn::parse_str("64").unwrap();
@@ -8753,15 +8781,17 @@ mod test {
                 assert!(impl_item.type_params.is_empty());
                 match &impl_item.self_ty {
                     Type::Struct {
-                        ident, type_args, ..
+                        ident,
+                        generic_args,
+                        ..
                     } => {
                         assert_eq!(ident.to_string(), "Pair");
-                        assert_eq!(type_args.len(), 1);
-                        match &type_args[0] {
-                            Type::Scalar {
+                        assert_eq!(generic_args.len(), 1);
+                        match &generic_args[0] {
+                            GenericArg::Type(Type::Scalar {
                                 ty: ScalarType::F32,
                                 ..
-                            } => {}
+                            }) => {}
                             _ => panic!("Expected f32 type arg"),
                         }
                     }
@@ -8834,7 +8864,7 @@ mod test {
         let expr = Expr::try_from(&expr).unwrap();
         match expr {
             Expr::FnCall {
-                path: FnPath::Ident(ident),
+                path: FnPath::Ident { ident, .. },
                 ..
             } => {
                 assert_eq!(ident.to_string(), "sin");
@@ -10900,7 +10930,6 @@ mod test {
         assert!(result.is_err());
     }
 
-
     #[test]
     fn parse_texture_type_texture2d_f32() {
         let ty: syn::Type = syn::parse_str("Texture2D<f32>").unwrap();
@@ -11083,7 +11112,6 @@ mod test {
             "Expected error for storage texture with only one type argument"
         );
     }
-
 
     #[test]
     fn parse_macro_rules_passthrough() {
@@ -11371,13 +11399,20 @@ mod test {
                 let last_stmt = f.block.stmt.last().unwrap();
                 match last_stmt {
                     Stmt::Expr { expr, .. } => match expr {
-                        Expr::FnCall {
-                            path, type_args, ..
-                        } => {
-                            assert!(matches!(path, FnPath::Ident(id) if id == "identity"));
-                            assert_eq!(type_args.len(), 1);
+                        Expr::FnCall { path, .. } => {
+                            let FnPath::Ident {
+                                ident,
+                                generic_args,
+                            } = path
+                            else {
+                                panic!("Expected FnPath::Ident, got: {path:?}")
+                            };
+                            assert_eq!(ident.to_string(), "identity");
+                            assert_eq!(generic_args.len(), 1);
                             assert!(matches!(
-                                &type_args[0],
+                                generic_args[0]
+                                    .as_type()
+                                    .expect("generic arg is not a type"),
                                 Type::Scalar {
                                     ty: ScalarType::F32,
                                     ..
@@ -11395,8 +11430,9 @@ mod test {
 
     #[test]
     fn parse_bool_const_generic_call_and_param() {
-        // `flag::<true>` parses to `ConstValue::Bool(true)` on the call,
-        // and a `const B: bool` parameter is accepted on the function.
+        // `flag::<true>` parses to a `GenericArg::Const` carrying
+        // `ConstValue::Bool(true)` riding the call path, and a
+        // `const B: bool` parameter is accepted on the function.
         let item: syn::Item = syn::parse_quote! {
             pub fn flag<const B: bool>(x: u32) -> u32 {
                 if B { x } else { 0u32 }
@@ -11422,9 +11458,18 @@ mod test {
                 let last_stmt = f.block.stmt.last().unwrap();
                 match last_stmt {
                     Stmt::Expr { expr, .. } => match expr {
-                        Expr::FnCall { const_args, .. } => {
-                            assert_eq!(const_args.len(), 1);
-                            assert_eq!(const_args[0], ir::ConstValue::Bool(true));
+                        Expr::FnCall { path, .. } => {
+                            let FnPath::Ident { generic_args, .. } = path else {
+                                panic!("Expected FnPath::Ident, got: {path:?}")
+                            };
+                            assert_eq!(generic_args.len(), 1);
+                            let arg = generic_args[0]
+                                .as_const()
+                                .expect("generic arg is not const");
+                            assert!(
+                                matches!(arg, ir::ConstArg::Value(ir::ConstValue::Bool(true))),
+                                "expected ConstValue::Bool(true), got: {arg:?}"
+                            );
                         }
                         _ => panic!("Expected FnCall"),
                     },
@@ -11449,11 +11494,17 @@ mod test {
                 let last_stmt = f.block.stmt.last().unwrap();
                 match last_stmt {
                     Stmt::Expr { expr, .. } => match expr {
-                        Expr::FnCall { type_args, .. } => {
-                            assert_eq!(type_args.len(), 1);
-                            assert!(
-                                matches!(&type_args[0], Type::TypeParam { ident } if ident == "T")
-                            );
+                        Expr::FnCall { path, .. } => {
+                            let FnPath::Ident { generic_args, .. } = path else {
+                                panic!("Expected FnPath::Ident, got: {path:?}")
+                            };
+                            assert_eq!(generic_args.len(), 1);
+                            assert!(matches!(
+                                generic_args[0]
+                                    .as_type()
+                                    .expect("generic arg is not a type"),
+                                Type::TypeParam { ident } if ident == "T"
+                            ));
                         }
                         _ => panic!("Expected FnCall"),
                     },
@@ -11486,7 +11537,6 @@ mod test {
             _ => panic!("expected Item::Fn"),
         }
     }
-
 
     #[test]
     fn parse_generic_impl_method_is_accepted() {
@@ -11641,16 +11691,17 @@ mod test {
             FnPath::TypeMethod {
                 ty,
                 method,
-                method_type_args,
-                method_const_args,
+                method_args,
                 ..
             } => {
                 assert_eq!(ty.to_string(), "MyBindGroup");
                 assert_eq!(method.to_string(), "read");
-                assert_eq!(method_type_args.len(), 1);
+                assert_eq!(method_args.len(), 1);
                 assert!(
                     matches!(
-                        method_type_args[0],
+                        method_args[0]
+                            .as_type()
+                            .expect("generic arg should be a type"),
                         Type::Vector {
                             elements: 4,
                             scalar_ty: ScalarType::F32,
@@ -11659,7 +11710,6 @@ mod test {
                     ),
                     "expected the turbofish arg to parse as vec4f"
                 );
-                assert!(method_const_args.is_empty());
             }
             _ => panic!("Expected FnPath::TypeMethod"),
         }
@@ -11693,6 +11743,9 @@ mod test {
     #[test]
     fn parse_type_method_call_mixed_turbofish() {
         // Both segments can carry arguments: `Struct::<f32>::method::<u32>(..)`.
+        // Each segment's list rides the path in source order: the struct
+        // segment's args in `struct_args`, the method segment's in
+        // `method_args`.
         let item: syn::Item = syn::parse_quote! {
             pub fn caller(data: Wrapper<f32>) -> u32 {
                 Wrapper::<f32>::unwrap_or::<u32>(data, 1u32)
@@ -11705,33 +11758,50 @@ mod test {
         let mut found = None;
         for stmt in &f.block.stmt {
             if let Stmt::Expr {
-                expr: Expr::FnCall {
-                    path, type_args, ..
-                },
+                expr: Expr::FnCall { path, .. },
                 ..
             } = stmt
             {
-                found = Some((path.clone(), type_args.clone()));
+                found = Some(path.clone());
             }
         }
-        let (path, type_args) = found.expect("expected a fn call statement");
+        let path = found.expect("expected a fn call statement");
         match path {
             FnPath::TypeMethod {
                 ty,
-                method_type_args,
+                struct_args,
+                method_args,
                 ..
             } => {
                 assert_eq!(ty.to_string(), "Wrapper");
                 assert_eq!(
-                    type_args.len(),
+                    struct_args.len(),
                     1,
-                    "the type segment's args ride the FnCall"
+                    "the struct segment's args ride the path"
                 );
+                assert!(matches!(
+                    struct_args[0]
+                        .as_type()
+                        .expect("struct segment arg is not a type"),
+                    Type::Scalar {
+                        ty: ScalarType::F32,
+                        ..
+                    }
+                ));
                 assert_eq!(
-                    method_type_args.len(),
+                    method_args.len(),
                     1,
                     "the method segment's args ride the path"
                 );
+                assert!(matches!(
+                    method_args[0]
+                        .as_type()
+                        .expect("method segment arg is not a type"),
+                    Type::Scalar {
+                        ty: ScalarType::U32,
+                        ..
+                    }
+                ));
             }
             _ => panic!("Expected FnPath::TypeMethod"),
         }
@@ -11865,28 +11935,34 @@ mod test {
                         let (_, ty) = local.ty.as_ref().expect("local should have type");
                         match ty {
                             Type::Struct {
-                                ident, type_args, ..
+                                ident,
+                                generic_args,
+                                ..
                             } => {
                                 assert_eq!(ident.to_string(), "Pair");
-                                assert_eq!(type_args.len(), 1);
+                                assert_eq!(generic_args.len(), 1);
                                 assert!(matches!(
-                                    &type_args[0],
+                                    generic_args[0]
+                                        .as_type()
+                                        .expect("generic arg is not a type"),
                                     Type::Scalar {
                                         ty: ScalarType::F32,
                                         ..
                                     }
                                 ));
                             }
-                            _ => panic!("Expected Type::Struct with type_args"),
+                            _ => panic!("Expected Type::Struct with generic_args"),
                         }
                         // Also check the struct constructor expression
                         let init = local.init.as_ref().expect("local should have init");
                         match &init.expr {
                             Expr::Struct {
-                                ident, type_args, ..
+                                ident,
+                                generic_args,
+                                ..
                             } => {
                                 assert_eq!(ident.to_string(), "Pair");
-                                assert_eq!(type_args.len(), 1);
+                                assert_eq!(generic_args.len(), 1);
                             }
                             _ => panic!("Expected Expr::Struct"),
                         }
@@ -11922,16 +11998,20 @@ mod test {
                         let param_ty = &f.inputs.first().unwrap().ty;
                         match param_ty {
                             Type::Struct {
-                                ident, type_args, ..
+                                ident,
+                                generic_args,
+                                ..
                             } => {
                                 assert_eq!(ident.to_string(), "Pair");
-                                assert_eq!(type_args.len(), 1);
+                                assert_eq!(generic_args.len(), 1);
                                 assert!(matches!(
-                                    &type_args[0],
+                                    generic_args[0]
+                                        .as_type()
+                                        .expect("generic arg is not a type"),
                                     Type::TypeParam { ident } if ident == "T"
                                 ));
                             }
-                            _ => panic!("Expected Struct type with type_args"),
+                            _ => panic!("Expected Struct type with generic_args"),
                         }
                         // Return type should be TypeParam
                         match &f.return_type {

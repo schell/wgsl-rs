@@ -29,10 +29,10 @@
 //! the detector matches type names, which the deshadow pass (a
 //! local-variable renamer) never touches.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
-    EmittedNames, EmittedProvenance, Source, SourceError, build_instance_items,
+    EmittedNames, EmittedProvenance, MethodArgSlot, Source, SourceError, build_instance_items,
     collect_template_names, ir, resolve_template,
 };
 
@@ -68,12 +68,15 @@ impl Source {
         // with their provenance.
         let mut emitted_names = EmittedNames::new();
         let mut items: Vec<ir::Item> = Vec::new();
+        let mut root_own_bounds: (usize, usize) = (0, 0);
         collect_ir_items(
             self,
             &mut visited,
             &mut seen,
             &mut emitted_names,
             &mut items,
+            true,
+            &mut root_own_bounds,
         )?;
         Ok(ir::Module {
             name: self.name,
@@ -81,22 +84,230 @@ impl Source {
             attrs: Vec::new(),
         })
     }
+
+    /// Like [`Self::assemble_ir`], but also resolves the same-module
+    /// free-function template calls that the macro deferred to the
+    /// runtime: the generic calls inside an instantiated generic entry
+    /// point (`axis_mul::<D>(..)`), whose const-param slots are
+    /// runtime-resolver-owned values the macro can neither key nor
+    /// stamp.
+    ///
+    /// `subst_types` binds type-parameter slots in the deferred calls'
+    /// argument lists (the macro-emitted `instantiate::<…>()` type
+    /// substitution map, keyed by the entry points' positional encoded
+    /// names), and `consts` binds the const-param slots (keyed by the
+    /// `{fn}_c{i}` encoding). Each resolved call's target instance is
+    /// stamped through the same pipeline cross-source instantiations
+    /// use — dependency recursion, method dependencies, the provenance
+    /// dedup with the provider's macro-time instances, and the
+    /// collision checks — so a resolved instance, a provider-compiled
+    /// one, and an assembled dependency instance all share one name
+    /// space with one set of loud-failure rules. Unbindable slots are a
+    /// loud [`SourceError::UnresolvedTemplateCall`], never a silent
+    /// placeholder.
+    pub fn assemble_ir_resolved(
+        &self,
+        subst_types: &HashMap<String, ir::Type>,
+        consts: &HashMap<String, ir::ConstValue>,
+    ) -> Result<ir::Module, SourceError<'_>> {
+        let mut visited: HashSet<u64> = HashSet::new();
+        visited.insert(self.id);
+        let mut seen: HashSet<(u64, String, Vec<String>, Vec<String>)> = HashSet::new();
+        let mut emitted_names = EmittedNames::new();
+        let mut items: Vec<ir::Item> = Vec::new();
+        let mut root_own_bounds: (usize, usize) = (0, 0);
+        collect_ir_items(
+            self,
+            &mut visited,
+            &mut seen,
+            &mut emitted_names,
+            &mut items,
+            true,
+            &mut root_own_bounds,
+        )?;
+
+        // The resolver's scope is exactly the root's own items chunk:
+        // deferred calls can only live there. Template and instantiation
+        // chunks are dependency-resolved by the machinery that stamps
+        // them (their call sites carry substituted arguments whose
+        // composition names the stamped instance), and the macro fences
+        // make resolver-owned shapes impossible anywhere else.
+        let (start, end) = root_own_bounds;
+        let mut chunks: Vec<ir::Item> = Vec::new();
+        let resolve_result =
+            ir::resolve_free_fn_calls(&mut items[start..end], &mut |name, args| {
+                self.resolve_deferred_call(
+                    name,
+                    args,
+                    subst_types,
+                    consts,
+                    &mut seen,
+                    &mut emitted_names,
+                    &mut chunks,
+                )
+                .map_err(|error| error.to_string())
+            });
+        if let Err(message) = resolve_result {
+            return Err(SourceError::UnresolvedTemplateCall {
+                source_name: self.name.to_string(),
+                message,
+            });
+        }
+        items.extend(chunks);
+        Ok(ir::Module {
+            name: self.name,
+            items,
+            attrs: Vec::new(),
+        })
+    }
+
+    /// Resolve one deferred same-module template call: bind its argument
+    /// slots (`subst_types` for type params, `consts` for const-param
+    /// slots), compose the instance name the way every other stamping
+    /// path composes it (bucketed `mangle([base, type args…, const
+    /// args…])`), and stamp it through
+    /// [`collect_ir_instantiation`]. Returns the instance fn name the
+    /// call site is rewritten to.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_deferred_call(
+        &self,
+        name: &str,
+        args: &[ir::GenericArg],
+        subst_types: &HashMap<String, ir::Type>,
+        consts: &HashMap<String, ir::ConstValue>,
+        seen: &mut HashSet<(u64, String, Vec<String>, Vec<String>)>,
+        emitted_names: &mut EmittedNames,
+        chunks: &mut Vec<ir::Item>,
+    ) -> Result<String, SourceError<'_>> {
+        let Some(template) = self.templates.iter().find(|t| t.name == name) else {
+            return Err(SourceError::UnresolvedTemplateCall {
+                source_name: self.name.to_string(),
+                message: format!(
+                    "deferred call '{name}::<...>' does not name a template of source '{}'; \
+                     generic calls inside entry points must target a same-module generic function \
+                     with matching generic parameters",
+                    self.name
+                ),
+            });
+        };
+        let expected = template.type_params.len() + template.const_params.len();
+        if expected != args.len() {
+            return Err(SourceError::UnresolvedTemplateCall {
+                source_name: self.name.to_string(),
+                message: format!(
+                    "deferred call '{name}::<...>' supplies {} generic argument(s), but the \
+                     template expects {} ({} type + {} const)",
+                    args.len(),
+                    expected,
+                    template.type_params.len(),
+                    template.const_params.len()
+                ),
+            });
+        }
+
+        let mut types: Vec<ir::Type> = Vec::with_capacity(args.len());
+        let mut values: Vec<ir::ConstValue> = Vec::with_capacity(args.len());
+        let mut mangled_types: Vec<String> = Vec::with_capacity(args.len());
+        let mut mangled_consts: Vec<String> = Vec::with_capacity(args.len());
+        for arg in args {
+            match arg {
+                ir::GenericArg::Type(ty) => {
+                    // Slot binding is DEEP: a compound type argument
+                    // like `[T; D]` carries its slots nested in the
+                    // tree, and both kinds must bind or the stamped body
+                    // keeps a placeholder and the composed instance name
+                    // ignores the bound values. Unbound idents are NOT an
+                    // error: a WGSL-visible module constant spelled in an
+                    // array length renders as itself.
+                    let mut concrete = ty.clone();
+                    ir::substitute_type_deep(&mut concrete, subst_types, consts);
+                    if ir::type_has_unbound_slot(&concrete) {
+                        return Err(SourceError::UnresolvedTemplateCall {
+                            source_name: self.name.to_string(),
+                            message: format!(
+                                "deferred call '{name}::<...>' carries an unbound type-parameter \
+                                 slot inside a type argument; every entry-point type parameter \
+                                 must be supplied by the instantiate call"
+                            ),
+                        });
+                    }
+                    mangled_types.push(ir::type_to_ident(&concrete));
+                    types.push(concrete);
+                }
+                ir::GenericArg::Const(ir::ConstArg::Value(value)) => {
+                    values.push(*value);
+                    mangled_consts.push(ir::const_value_to_ident(value));
+                }
+                ir::GenericArg::Const(ir::ConstArg::Param(p)) => {
+                    let Some(&value) = consts.get(p) else {
+                        return Err(SourceError::UnresolvedTemplateCall {
+                            source_name: self.name.to_string(),
+                            message: format!(
+                                "const-param slot '{p}' of the deferred call '{name}::<...>' has \
+                                 no binding in this instantiation's consts; every entry-point \
+                                 const parameter must be supplied by the instantiate call"
+                            ),
+                        });
+                    };
+                    values.push(value);
+                    mangled_consts.push(ir::const_value_to_ident(&value));
+                }
+            }
+        }
+
+        let instance_name = if mangled_types.is_empty() && mangled_consts.is_empty() {
+            name.to_string()
+        } else {
+            let mut components = Vec::with_capacity(1 + mangled_types.len() + mangled_consts.len());
+            components.push(name.to_string());
+            components.extend(mangled_types.iter().cloned());
+            components.extend(mangled_consts.iter().cloned());
+            let str_components: Vec<&str> = components.iter().map(|s| s.as_str()).collect();
+            ir::mangle(&str_components)
+        };
+
+        // Stamp (or verify the provenance of) the instance through the
+        // same pipeline cross-source instantiations use; a duplicate
+        // shape dedups on `seen`, a provider-compiled instance dedups on
+        // provenance, and an authored collision fails loudly instead of
+        // retargeting the rewritten call at the wrong body.
+        collect_ir_instantiation(
+            &[self],
+            name,
+            &mangled_types,
+            &mangled_consts,
+            &types,
+            &values,
+            seen,
+            emitted_names,
+            chunks,
+        )?;
+        Ok(instance_name)
+    }
 }
 
 /// Concatenate `source` and its transitive imports' IR items into `out`
 /// (imports first, depth-first, deduplicated by id), then append this
 /// source's own items and its cross-source template instantiations.
+///
+/// `root_own_bounds` records the out-slice span of the ROOT source's own
+/// items — the only items a root-module assembly can contain deferred
+/// same-module template calls in. Nested frames (imports, re-exports)
+/// leave it untouched.
+#[allow(clippy::too_many_arguments)]
 fn collect_ir_items<'a>(
     source: &'a Source,
     visited: &mut HashSet<u64>,
     seen: &mut HashSet<(u64, String, Vec<String>, Vec<String>)>,
     emitted_names: &mut EmittedNames,
     out: &mut Vec<ir::Item>,
+    is_root: bool,
+    root_own_bounds: &mut (usize, usize),
 ) -> Result<(), SourceError<'a>> {
     // Imports first (depth-first, deduplicated by source id).
     for m in source.imports {
         if visited.insert(m.id) {
-            collect_ir_items(m, visited, seen, emitted_names, out)?;
+            collect_ir_items(m, visited, seen, emitted_names, out, false, root_own_bounds)?;
         }
     }
 
@@ -108,12 +319,28 @@ fn collect_ir_items<'a>(
     // lands (wgsl-rs#114).
     for reexport in source.reexports {
         if visited.insert(reexport.id) {
-            collect_ir_items(reexport, visited, seen, emitted_names, out)?;
+            collect_ir_items(
+                reexport,
+                visited,
+                seen,
+                emitted_names,
+                out,
+                false,
+                root_own_bounds,
+            )?;
         }
     }
     for named in source.named_exports {
         if visited.insert(named.source.id) {
-            collect_ir_items(named.source, visited, seen, emitted_names, out)?;
+            collect_ir_items(
+                named.source,
+                visited,
+                seen,
+                emitted_names,
+                out,
+                false,
+                root_own_bounds,
+            )?;
         }
     }
 
@@ -168,7 +395,13 @@ fn collect_ir_items<'a>(
             _ => {}
         }
     }
+    if is_root {
+        root_own_bounds.0 = out.len();
+    }
     out.extend(ir_module.items);
+    if is_root {
+        root_own_bounds.1 = out.len();
+    }
 
     // Cross-source template instantiations.
     for inst in source.instantiations {
@@ -273,30 +506,57 @@ fn collect_ir_instantiation<'a>(
     // substitution) so a body calling the same method with two
     // different mappings targets two different instances.
     let mut items = items;
-    let mut method_rewrites: Vec<(String, String, Vec<ir::Type>, String)> = Vec::new();
+    let mut method_rewrites: Vec<ir::Rewrite> = Vec::new();
     for mdep in template.method_dependencies {
-        let spec_args: Vec<ir::Type> = mdep
-            .type_param_mapping
-            .iter()
-            .map(|&i| type_args[i].clone())
-            .collect();
-        let (instance_name, chunk) = crate::instantiate_method_dep(
-            source,
-            mdep,
-            type_args,
-            mangled_type_args,
-            seen,
-            emitted_names,
-        )?;
+        // Per-slot argument values, in call order: a type slot binds
+        // from the caller's concrete types, a const slot from the
+        // caller's consts. Either index out of range is loud here
+        // rather than silently zipping a short tail.
+        let mut spec_args: Vec<ir::GenericArg> = Vec::with_capacity(mdep.arg_slots.len());
+        for slot in mdep.arg_slots {
+            let arg = match slot {
+                MethodArgSlot::CallerTypeParam(k) => {
+                    let Some(t) = type_args.get(*k) else {
+                        return Err(SourceError::UnresolvedTemplateCall {
+                            source_name: source.name.to_string(),
+                            message: format!(
+                                "method dependency '{}::{}' maps an argument to the enclosing \
+                                 template's type parameter {}, but this instantiation was not \
+                                 given that many type arguments",
+                                mdep.self_name, mdep.method, k
+                            ),
+                        });
+                    };
+                    ir::GenericArg::Type(t.clone())
+                }
+                MethodArgSlot::CallerConstParam(k) => {
+                    let Some(c) = const_args.get(*k) else {
+                        return Err(SourceError::UnresolvedTemplateCall {
+                            source_name: source.name.to_string(),
+                            message: format!(
+                                "method dependency '{}::{}' maps an argument to the enclosing \
+                                 template's const parameter {}, but this instantiation was not \
+                                 given that many const arguments",
+                                mdep.self_name, mdep.method, k
+                            ),
+                        });
+                    };
+                    ir::GenericArg::Const(ir::ConstArg::Value(*c))
+                }
+            };
+            spec_args.push(arg);
+        }
+        let (instance_name, chunk) =
+            crate::instantiate_method_dep(source, mdep, &spec_args, seen, emitted_names)?;
         if !chunk.is_empty() {
             out.extend(chunk);
         }
-        method_rewrites.push((
-            mdep.self_name.to_string(),
-            mdep.method.to_string(),
+        method_rewrites.push(ir::Rewrite {
+            self_name: mdep.self_name.to_string(),
+            method: mdep.method.to_string(),
             spec_args,
             instance_name,
-        ));
+        });
     }
     ir::rewrite_method_calls(&mut items, &method_rewrites);
 

@@ -27,8 +27,8 @@
 //! prune the traversal at that point).
 
 use crate::parse::{
-    Block, CaseSelector, ElseBody, Error, Expr, Field, Item, ItemConst, ItemFn, ItemImpl,
-    ItemStruct, Stmt, StmtIf, Type,
+    Block, CaseSelector, ElseBody, Error, Expr, Field, FnPath, GenericArg, Item, ItemConst, ItemFn,
+    ItemImpl, ItemStruct, Stmt, StmtIf, Type,
 };
 
 /// A mutable visitor over the parse AST.
@@ -289,14 +289,44 @@ pub(crate) fn walk_if<V: ParseVisitorMut + ?Sized>(v: &mut V, i: &mut StmtIf) ->
     Ok(())
 }
 
+/// Walk one generic-argument slot: only `Type` elements carry nested
+/// structure, so `Const` elements (concrete values and const-param
+/// references) are skipped.
+pub(crate) fn walk_generic_arg<V: ParseVisitorMut + ?Sized>(
+    v: &mut V,
+    arg: &mut GenericArg,
+) -> Result<(), Error> {
+    if let GenericArg::Type(ty) = arg {
+        v.visit_type(ty)?;
+    }
+    Ok(())
+}
+
 /// Walk an expression's sub-expressions and any embedded types.
 pub(crate) fn walk_expr<V: ParseVisitorMut + ?Sized>(v: &mut V, e: &mut Expr) -> Result<(), Error> {
     match e {
-        Expr::FnCall {
-            type_args, params, ..
-        } => {
-            for ta in type_args.iter_mut() {
-                v.visit_type(ta)?;
+        Expr::FnCall { path, params, .. } => {
+            // Every generic-argument list rides on the path: the fn
+            // turbofish on an `Ident` path, the struct and method
+            // segments on a `TypeMethod` path.
+            match path {
+                FnPath::Ident { generic_args, .. } => {
+                    for arg in generic_args.iter_mut() {
+                        walk_generic_arg(v, arg)?;
+                    }
+                }
+                FnPath::TypeMethod {
+                    struct_args,
+                    method_args,
+                    ..
+                } => {
+                    for arg in struct_args.iter_mut() {
+                        walk_generic_arg(v, arg)?;
+                    }
+                    for arg in method_args.iter_mut() {
+                        walk_generic_arg(v, arg)?;
+                    }
+                }
             }
             for p in params.iter_mut() {
                 v.visit_expr(p)?;
@@ -334,10 +364,12 @@ pub(crate) fn walk_expr<V: ParseVisitorMut + ?Sized>(v: &mut V, e: &mut Expr) ->
             v.visit_type(ty)?;
         }
         Expr::Struct {
-            type_args, fields, ..
+            generic_args,
+            fields,
+            ..
         } => {
-            for ta in type_args.iter_mut() {
-                v.visit_type(ta)?;
+            for arg in generic_args.iter_mut() {
+                walk_generic_arg(v, arg)?;
             }
             for field in fields.iter_mut() {
                 v.visit_expr(&mut field.expr)?;
@@ -379,9 +411,9 @@ pub(crate) fn walk_type<V: ParseVisitorMut + ?Sized>(v: &mut V, t: &mut Type) ->
         Type::AssocType { ty, .. } => {
             v.visit_type(ty)?;
         }
-        Type::Struct { type_args, .. } => {
-            for ta in type_args.iter_mut() {
-                v.visit_type(ta)?;
+        Type::Struct { generic_args, .. } => {
+            for arg in generic_args.iter_mut() {
+                walk_generic_arg(v, arg)?;
             }
         }
         Type::Scalar { .. }

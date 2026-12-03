@@ -451,7 +451,7 @@ fn enum_default_impl(e: &parse::ItemEnum) -> Option<ir::ItemImpl> {
                 annotation: ir::ReturnTypeAnnotation::None,
                 ty: ir::Type::Struct {
                     name: name.clone(),
-                    type_args: vec![],
+                    generic_args: vec![],
                 },
             },
             block: ir::Block {
@@ -647,6 +647,15 @@ fn builtin_from_ident(i: &proc_macro2::Ident) -> Result<ir::BuiltIn> {
     })
 }
 
+// ===== Generics =====
+
+pub fn generic_arg_from_parse(t: &parse::GenericArg) -> Result<ir::GenericArg> {
+    Ok(match t {
+        parse::GenericArg::Type(ty) => ir::GenericArg::Type(ty_from_parse(ty)?),
+        parse::GenericArg::Const { arg, span: _ } => ir::GenericArg::Const(arg.clone()),
+    })
+}
+
 // ===== Types =====
 
 /// Convert a parse type to IR.
@@ -691,12 +700,14 @@ pub fn ty_from_parse(t: &parse::Type) -> Result<ir::Type> {
             elem: Box::new(ty_from_parse(elem)?),
         },
         parse::Type::Struct {
-            ident, type_args, ..
+            ident,
+            generic_args,
+            ..
         } => ir::Type::Struct {
             name: ident.to_string(),
-            type_args: type_args
+            generic_args: generic_args
                 .iter()
-                .map(ty_from_parse)
+                .map(generic_arg_from_parse)
                 .collect::<Result<Vec<_>>>()?,
         },
         parse::Type::Ptr {
@@ -884,23 +895,17 @@ pub fn expr_from_parse(e: &parse::Expr) -> Result<ir::Expr> {
             lhs: Box::new(expr_from_parse(lhs)?),
             ty: Box::new(ty_from_parse(ty)?),
         },
-        parse::Expr::FnCall {
-            path,
-            type_args,
-            params,
-            ..
-        } => {
-            // Note: parse `const_args` ride only on rewritten calls at
-            // macro time (`mangle_name` folds them into the instance
-            // ident); the IR keeps no separate slot for them, matching
-            // the pre-refactor behavior. Dep-recorded calls carrying
-            // const args are rejected at parse time (the
-            // `ScanDepsVisitor` fence in the macro crate), so dropping
-            // them here cannot silently discard a runtime dependency's
-            // consts. `fn_path` preserves the method segment's own
-            // args, and the call's type-segment args attach to the path
-            // here.
-            let path = fn_path(path)?.with_type_args(converted_call_type_args(type_args)?);
+        parse::Expr::FnCall { path, params, .. } => {
+            // Concrete generic calls arrive at IR conversion with every
+            // argument list cleared: monomorphization rewrites them to
+            // `FnPath::Ident` with the mangled instance name folded in.
+            // The only arguments that survive are the symbolic ones on
+            // shipped template bodies — enclosing type params for
+            // runtime method-instantiation, and const-param slots the
+            // runtime resolver binds from the entry point's consts map.
+            // `fn_path` converts those 1:1; a concrete leftover is a
+            // loud error there, never a silent drop.
+            let path = fn_path(path)?;
             ir::Expr::FnCall {
                 path,
                 params: params
@@ -911,14 +916,14 @@ pub fn expr_from_parse(e: &parse::Expr) -> Result<ir::Expr> {
         }
         parse::Expr::Struct {
             ident,
-            type_args,
+            generic_args,
             fields,
             ..
         } => ir::Expr::Struct {
             name: ident.to_string(),
-            type_args: type_args
+            generic_args: generic_args
                 .iter()
-                .map(ty_from_parse)
+                .map(generic_arg_from_parse)
                 .collect::<Result<Vec<_>>>()?,
             fields: fields
                 .iter()
@@ -957,52 +962,48 @@ pub fn expr_from_parse(e: &parse::Expr) -> Result<ir::Expr> {
 
 /// Converts the call's type-segment turbofish arguments in one go: they
 /// attach to the converted `FnPath` (which owns every argument list).
-fn converted_call_type_args(type_args: &[parse::Type]) -> Result<Vec<ir::Type>> {
+fn converted_call_generic_args(type_args: &[parse::GenericArg]) -> Result<Vec<ir::GenericArg>> {
     type_args
         .iter()
-        .map(ty_from_parse)
+        .map(generic_arg_from_parse)
         .collect::<Result<Vec<_>>>()
 }
 
 fn fn_path(p: &parse::FnPath) -> Result<ir::FnPath> {
     match p {
-        parse::FnPath::Ident(i) => Ok(ir::FnPath::Ident {
+        parse::FnPath::Ident {
+            ident: i,
+            generic_args,
+        } => Ok(ir::FnPath::Ident {
             name: i.to_string(),
-            type_args: Vec::new(),
+            generic_args: converted_call_generic_args(generic_args)?,
         }),
         parse::FnPath::TypeMethod {
             ty,
             method,
-            method_type_args,
-            method_const_args,
+            struct_args,
+            method_args,
             ..
         } => {
-            // Symbolic method-level arguments (type parameters of an
-            // enclosing template) are preserved for runtime
-            // method-instantiation (wgslrs-17.6): the shipped template's
-            // call is substituted and rewritten by the runtime
-            // instantiator, and the renderer composes the instance name
-            // from the substituted args. Concrete leftovers reaching IR
-            // are still a loud error — every concrete call site is
-            // rewritten by monomorphization, so surviving concrete
-            // arguments mean a call was silently dropped. Const args have
-            // no runtime mapping yet, so any of them reaching IR stays a
-            // loud error too.
-            let symbolic = method_type_args
-                .iter()
-                .all(|ty| matches!(ty, parse::Type::TypeParam { .. }));
-            if !method_type_args.is_empty() && symbolic && method_const_args.is_empty() {
+            // What survives to IR on a `TypeMethod` path: symbolic
+            // method-level arguments (type parameters of an enclosing
+            // template, preserved for runtime method-instantiation),
+            // const-param slots (resolver-owned: the runtime binds them
+            // from the entry point's consts map), and the same symbolic
+            // shapes on the struct segment. Concrete calls arrive
+            // rewritten to `FnPath::Ident` by monomorphization, so a
+            // concrete leftover on either segment means a call was
+            // silently dropped: loud error, never a silent drop.
+            let all_symbolic =
+                struct_args.iter().all(is_symbolic_arg) && method_args.iter().all(is_symbolic_arg);
+            if all_symbolic {
                 Ok(ir::FnPath::TypeMethod {
                     ty: ty.to_string(),
                     method: method.to_string(),
-                    type_args: Vec::new(),
-                    method_type_args: method_type_args
-                        .iter()
-                        .map(ty_from_parse)
-                        .collect::<Result<Vec<_>>>()?,
-                    method_const_args: Vec::new(),
+                    struct_args: converted_call_generic_args(struct_args)?,
+                    method_args: converted_call_generic_args(method_args)?,
                 })
-            } else if !method_type_args.is_empty() || !method_const_args.is_empty() {
+            } else {
                 Err(ConvertError::Unsupported {
                     span: ty.span(),
                     note: format!(
@@ -1010,17 +1011,24 @@ fn fn_path(p: &parse::FnPath) -> Result<ir::FnPath> {
                         ty, method
                     ),
                 })
-            } else {
-                Ok(ir::FnPath::TypeMethod {
-                    ty: ty.to_string(),
-                    method: method.to_string(),
-                    type_args: Vec::new(),
-                    method_type_args: Vec::new(),
-                    method_const_args: Vec::new(),
-                })
             }
         }
     }
+}
+
+/// Whether one parse generic-argument slot is symbolic: a type param
+/// (preserved for runtime substitution) or a const-param reference
+/// (resolver-owned). Concrete values and concrete types reaching IR
+/// conversion on a shipped body are upstream bugs — see [`fn_path`].
+fn is_symbolic_arg(arg: &parse::GenericArg) -> bool {
+    matches!(
+        arg,
+        parse::GenericArg::Type(parse::Type::TypeParam { .. })
+            | parse::GenericArg::Const {
+                arg: ir::ConstArg::Param(_),
+                ..
+            }
+    )
 }
 
 fn lit(l: &parse::Lit) -> Result<ir::Lit> {

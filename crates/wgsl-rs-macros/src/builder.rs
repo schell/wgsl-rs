@@ -463,16 +463,23 @@ pub(crate) fn gen_builder(crate_path: &syn::Path, wgsl_module: &parse::ItemMod) 
         pub fn instantiate #impl_generics () -> #ir_p::Module
         #split_where_clause
         {
-            let mut __ir_module = WGSL_SOURCE
-                .assemble_ir()
-                .expect(#expect_msg);
             let __subst: ::std::collections::HashMap<::std::string::String, #ir_p::Type> = [
                 #(#subst_entries),*
             ].into_iter().collect();
-            #ir_p::substitute_types(&mut __ir_module, &__subst);
             let __const_subst: ::std::collections::HashMap<::std::string::String, #ir_p::ConstValue> = [
                 #(#const_subst_entries),*
             ].into_iter().collect();
+            // Assembly resolves the same-module generic calls the macro
+            // deferred to the runtime (the entry points' `foo::<D>(..)`
+            // sites), binding their argument slots from the two maps
+            // above and stamping the target instances through the same
+            // pipeline cross-source instantiations use. The resolver
+            // runs before the whole-module substitution passes so every
+            // slot binding is available to it.
+            let mut __ir_module = WGSL_SOURCE
+                .assemble_ir_resolved(&__subst, &__const_subst)
+                .expect(#expect_msg);
+            #ir_p::substitute_types(&mut __ir_module, &__subst);
             #ir_p::substitute_consts(&mut __ir_module, &__const_subst);
             #validate_pack_bindings
             #ir_p::suffix_module(&mut __ir_module);

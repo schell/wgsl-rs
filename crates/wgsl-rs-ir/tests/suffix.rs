@@ -349,7 +349,7 @@ fn struct_item(name: &str, type_params: &[&str], fields: &[(&str, Type)]) -> Ite
 fn struct_expr(name: &str, type_args: Vec<Type>, fields: Vec<(&str, Expr)>) -> Expr {
     Expr::Struct {
         name: name.to_string(),
-        type_args,
+        generic_args: type_args.into_iter().map(GenericArg::Type).collect(),
         fields: fields
             .into_iter()
             .map(|(member, expr)| FieldValue {
@@ -403,7 +403,7 @@ fn struct_constructor_fields_get_declared_types() {
             vec![],
             returns(Type::Struct {
                 name: "Counter".to_string(),
-                type_args: vec![],
+                generic_args: vec![],
             }),
             vec![Stmt::Return(Some(struct_expr(
                 "Counter",
@@ -464,7 +464,7 @@ fn generic_struct_fields_substitute_type_args() {
             vec![],
             returns(Type::Struct {
                 name: "Pair".to_string(),
-                type_args: vec![u32_ty()],
+                generic_args: vec![GenericArg::Type(u32_ty())],
             }),
             vec![Stmt::Return(Some(struct_expr(
                 "Pair",
@@ -557,7 +557,7 @@ fn assignment_to_field_uses_field_type() {
                     "c",
                     Some(Type::Struct {
                         name: "Counter".to_string(),
-                        type_args: vec![],
+                        generic_args: vec![],
                     }),
                     Some(struct_expr(
                         "Counter",
@@ -664,7 +664,7 @@ fn call(name: &str, params: Vec<Expr>) -> Expr {
     Expr::FnCall {
         path: FnPath::Ident {
             name: name.to_string(),
-            type_args: vec![],
+            generic_args: vec![],
         },
         params,
     }
@@ -675,9 +675,8 @@ fn method_call(ty: &str, method: &str, params: Vec<Expr>) -> Expr {
         path: FnPath::TypeMethod {
             ty: ty.to_string(),
             method: method.to_string(),
-            type_args: vec![],
-            method_type_args: Vec::new(),
-            method_const_args: Vec::new(),
+            struct_args: vec![],
+            method_args: vec![],
         },
         params,
     }
@@ -823,14 +822,14 @@ fn impl_method_params_propagate_into_args() {
                         "c",
                         Type::Struct {
                             name: "Counter".to_string(),
-                            type_args: vec![],
+                            generic_args: vec![],
                         },
                     ),
                     arg("amount", u32_ty()),
                 ],
                 return_type: returns(Type::Struct {
                     name: "Counter".to_string(),
-                    type_args: vec![],
+                    generic_args: vec![],
                 }),
                 block: Block {
                     stmts: vec![Stmt::Return(Some(ident("c")))],
@@ -2319,7 +2318,7 @@ fn turbofish_vector_constructor_registers_vector_type() {
                 Some(Expr::FnCall {
                     path: FnPath::Ident {
                         name: "vec4".to_string(),
-                        type_args: vec![u32_ty()],
+                        generic_args: vec![GenericArg::Type(u32_ty())],
                     },
                     params: vec![bare_int("0"), bare_int("0"), bare_int("0"), bare_int("0")],
                 }),

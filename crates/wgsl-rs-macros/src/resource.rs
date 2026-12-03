@@ -9,7 +9,7 @@ use quote::{ToTokens, format_ident, quote};
 use syn::{Ident, Token, spanned::Spanned};
 use wgsl_rs_ir as ir;
 
-use crate::parse::{self, InterStageIo, ParseContext, StorageAccess, Type};
+use crate::parse::{self, GenericArg, InterStageIo, ParseContext, StorageAccess, Type};
 
 /// The resource constructor used by an annotated field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,9 +413,9 @@ fn type_references_param(ty: &Type, name: &str) -> bool {
         Type::Array { elem, .. } | Type::RuntimeArray { elem, .. } | Type::Atomic { elem, .. } => {
             type_references_param(elem, name)
         }
-        Type::Struct { type_args, .. } => {
-            type_args.iter().any(|ty| type_references_param(ty, name))
-        }
+        Type::Struct { generic_args, .. } => generic_args
+            .iter()
+            .any(|arg| matches!(arg, GenericArg::Type(ty) if type_references_param(ty, name))),
         Type::Ptr { elem, .. } | Type::Phantom { elem, .. } => type_references_param(elem, name),
         Type::AssocType { ty, .. } => type_references_param(ty, name),
         Type::Scalar { .. }
@@ -1470,7 +1470,7 @@ impl BodyLowerer<'_> {
         params: &mut syn::punctuated::Punctuated<parse::Expr, Token![,]>,
     ) -> parse::Result<()> {
         let (key, span) = match path {
-            parse::FnPath::Ident(ident) => (ident.to_string(), ident.span()),
+            parse::FnPath::Ident { ident, .. } => (ident.to_string(), ident.span()),
             parse::FnPath::TypeMethod { ty, method, .. } => {
                 (format!("{ty}::{method}"), method.span())
             }
@@ -1624,7 +1624,12 @@ impl crate::parse_visitor::ParseVisitorMut for BodyLowerer<'_> {
         if let parse::Expr::FnCall { path, params, .. } = expr {
             // WGSL arrayLength is the one supported builtin here that needs
             // a pointer to the global storage value rather than its value.
-            if matches!(path, parse::FnPath::Ident(ident) if ident == "array_length") {
+            if matches!(
+                path,
+                parse::FnPath::Ident {
+                    ident, ..
+                } if ident == "array_length"
+            ) {
                 for param_expr in params.iter_mut() {
                     let parse::Expr::Reference { expr: inner, .. } = param_expr else {
                         continue;

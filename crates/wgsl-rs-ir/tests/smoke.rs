@@ -70,7 +70,7 @@ fn type_display_renders_wgsl_spelling() {
     assert_eq!(
         Type::Struct {
             name: "Camera".to_string(),
-            type_args: vec![]
+            generic_args: vec![]
         }
         .to_string(),
         "Camera"
@@ -261,7 +261,7 @@ fn renders_struct_and_impl() {
                         name: "p".to_string(),
                         ty: Type::Struct {
                             name: "Point".to_string(),
-                            type_args: vec![],
+                            generic_args: vec![],
                         },
                         attrs: vec![],
                     }],
@@ -296,7 +296,7 @@ fn renders_struct_and_impl() {
 fn renders_struct_expr_positionally() {
     let e = Expr::Struct {
         name: "Point".to_string(),
-        type_args: vec![],
+        generic_args: vec![],
         fields: vec![
             FieldValue {
                 member: "x".to_string(),
@@ -318,7 +318,7 @@ fn renders_struct_expr_positionally() {
             name: "P".to_string(),
             ty: Type::Struct {
                 name: "Point".to_string(),
-                type_args: vec![],
+                generic_args: vec![],
             },
             expr: e,
             attrs: vec![],
@@ -467,7 +467,7 @@ fn fn_call_translates_builtin_names() {
                     expr: Expr::FnCall {
                         path: FnPath::Ident {
                             name: "inverse_sqrt".to_string(),
-                            type_args: vec![],
+                            generic_args: vec![],
                         },
                         params: vec![ident("x")],
                     },

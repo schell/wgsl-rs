@@ -825,7 +825,7 @@ fn type_size_unknown_struct_falls_back_to_zero() {
     };
     let s = ir::Type::Struct {
         name: "NotDefined".to_string(),
-        type_args: vec![],
+        generic_args: vec![],
     };
     assert_eq!(wg::type_byte_size(&s, &m), 0);
 }

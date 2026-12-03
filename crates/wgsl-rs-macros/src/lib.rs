@@ -8,7 +8,7 @@ use syn::{
     visit_mut::{self, VisitMut},
 };
 
-use crate::parse::InterStageIo;
+use crate::{monomorphize::MethodArgSlot, parse::InterStageIo};
 
 mod bind_group;
 mod builder;
@@ -622,13 +622,24 @@ fn gen_wgsl_module(
                     let template_name = &mdep.template_name;
                     let self_name = &mdep.self_name;
                     let method = &mdep.method;
-                    let mapping = &mdep.type_param_mapping;
+                    let slots: Vec<proc_macro2::TokenStream> = mdep
+                        .arg_slots
+                        .iter()
+                        .map(|slot| match slot {
+                            MethodArgSlot::CallerTypeParam(i) => {
+                                quote! { #crate_path::MethodArgSlot::CallerTypeParam(#i) }
+                            }
+                            MethodArgSlot::CallerConstParam(i) => {
+                                quote! { #crate_path::MethodArgSlot::CallerConstParam(#i) }
+                            }
+                        })
+                        .collect();
                     quote! {
                         #crate_path::MethodDependency {
                             template_name: #template_name,
                             self_name: #self_name,
                             method: #method,
-                            type_param_mapping: &[#(#mapping),*],
+                            arg_slots: &[#(#slots),*],
                         }
                     }
                 })
@@ -986,8 +997,7 @@ fn go_wgsl(attr: TokenStream, mut input_mod: syn::ItemMod) -> Result<TokenStream
     let mut mono_result = monomorphize::run(&mut wgsl_module)?;
     // Resolve associated type projections (e.g. `Self::Array`, `T::Array`)
     // to concrete types using the impl-block index.
-    monomorphize::resolve_assoc_types(&mut wgsl_module)?;
-    // Lower vector `==`/`!=` to `all(...)` wraps (#164). Runs after mono so
+    monomorphize::resolve_assoc_types(&mut wgsl_module)?; // Lower vector `==`/`!=` to `all(...)` wraps (#164). Runs after mono so
     // monomorphized functions have concrete param types.
     vector_cmp::rewrite(&mut wgsl_module.content);
     // Reject bare-identifier `get!`/`get_mut!`/`load!` targets: resource
@@ -1864,8 +1874,9 @@ pub fn ptr(input: TokenStream) -> TokenStream {
 /// Derives a `Wgsl` implementation for a type.
 ///
 /// The generated `to_ir()` method returns:
-/// - `wgsl_rs_ir::Type::Struct { name, type_args }` for structs (where
-///   `type_args` is built from each generic type parameter via `T::to_ir()`).
+/// - `wgsl_rs_ir::Type::Struct { name, generic_args }` for structs (where
+///   `generic_args` wraps each generic type parameter's `T::to_ir()` in a
+///   `GenericArg::Type`).
 /// - `wgsl_rs_ir::Type::Scalar(ScalarType::U32)` for enums (since enums render
 ///   as `u32` aliases in WGSL).
 ///
@@ -1902,7 +1913,9 @@ pub fn derive_wgsl(input: TokenStream) -> TokenStream {
         .type_params()
         .map(|param| {
             let pident = &param.ident;
-            quote::quote! { <#pident as #wgsl_trait>::to_ir() }
+            quote::quote! {
+                #ir_path::GenericArg::Type(<#pident as #wgsl_trait>::to_ir())
+            }
         })
         .collect::<Vec<_>>();
 
@@ -1912,7 +1925,7 @@ pub fn derive_wgsl(input: TokenStream) -> TokenStream {
                 fn to_ir() -> #ir_path::Type {
                     #ir_path::Type::Struct {
                         name: stringify!(#ident).to_string(),
-                        type_args: ::std::vec![
+                        generic_args: ::std::vec![
                             #(#tys),*
                         ]
                     }

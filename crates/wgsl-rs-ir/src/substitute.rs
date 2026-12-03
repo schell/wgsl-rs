@@ -57,6 +57,26 @@ pub fn substitute_consts_in_items(items: &mut [Item], consts: &HashMap<String, C
     }
 }
 
+/// Deeply substitute a single type argument in place: [`Type::TypeParam`]
+/// slots from `subst` (the whole tree, exactly [`sub_type`]'s traversal)
+/// and const-param references — `Expr::Ident` in array lengths and
+/// `ConstArg::Param` slots — from `consts` (the [`sub_type_const`]
+/// traversal). This is the runtime resolver's per-argument binding for
+/// compound type arguments like `[T; D]`, whose slots are nested rather
+/// than top-level.
+///
+/// Unmatched idents (e.g. a WGSL-visible module constant spelled in an
+/// array length) remain; callers that must not leak symbolic material
+/// into instance names run their own loud checks after binding.
+pub fn substitute_type_deep(
+    ty: &mut Type,
+    subst: &HashMap<String, Type>,
+    consts: &HashMap<String, ConstValue>,
+) {
+    sub_type(ty, subst);
+    sub_type_const(ty, consts);
+}
+
 /// Rename every reference to `from` (as a struct / function name) to
 /// `to` across the supplied IR items. Used at template instantiation
 /// time to mangle generic names like `Pair` → `Pair_f32` and `id` →
@@ -1570,16 +1590,56 @@ fn rewrite_method_calls_in_if(i: &mut StmtIf, rewrites: &[Rewrite]) {
 // caller owns the per-call resolution (consts-map binding, template
 // lookup, instance stamping, dedup) and returns the instance fn name.
 
-/// Rewrite every surviving generic `FnPath::Ident` call site in `items`
-/// through `resolve`. A call site qualifies when its argument list is
-/// non-empty: concrete calls arrive already rewritten to plain instance
-/// names, method-turbofish calls belong to the method-dependency
-/// machinery, and dependency-recorded call sites inside stamped
-/// instance chunks are resolved by that machinery (their substituted
-/// arguments compose the stamped instance name at render time). The
-/// only calls still carrying arguments at resolution time are the
-/// same-module free-fn template calls the macro could neither key nor
-/// stamp: a const-param slot is a runtime-resolver-owned value.
+/// Whether one generic-argument slot is a deferred placeholder: a
+/// `Type::TypeParam` the enclosing instantiation must bind from its type
+/// substitution, or a `ConstArg::Param` the entry point's consts map
+/// owns. Concrete slots (values, and types spelled with no unresolved
+/// parameter — builtin constructors like `vec4::<f32>(..)` keep theirs
+/// for rendering and suffixing) are not the resolver's to rewrite.
+pub fn is_symbolic_generic_arg(arg: &GenericArg) -> bool {
+    match arg {
+        GenericArg::Type(ty) => contains_type_param(ty),
+        GenericArg::Const(ConstArg::Param(_)) => true,
+        GenericArg::Const(ConstArg::Value(_)) => false,
+    }
+}
+
+/// Whether any slot of a merged argument list is deferred (see
+/// [`is_symbolic_generic_arg`]).
+fn has_symbolic_slot(args: &[GenericArg]) -> bool {
+    args.iter().any(is_symbolic_generic_arg)
+}
+
+/// Whether `ty` references an unresolved [`Type::TypeParam`] anywhere in
+/// its tree.
+fn contains_type_param(ty: &Type) -> bool {
+    match ty {
+        Type::TypeParam { .. } => true,
+        Type::Array { elem, .. } | Type::RuntimeArray { elem } | Type::Atomic { elem } => {
+            contains_type_param(elem)
+        }
+        Type::Ptr { elem, .. } | Type::Phantom { elem } => contains_type_param(elem),
+        Type::AssocType { ty: inner, .. } => contains_type_param(inner),
+        Type::Struct { generic_args, .. } => generic_args
+            .iter()
+            .any(|arg| matches!(arg, GenericArg::Type(t) if contains_type_param(t))),
+        _ => false,
+    }
+}
+
+/// Rewrite surviving *deferred* generic `FnPath::Ident` call sites in
+/// `items` through `resolve`. A call site qualifies when its argument
+/// list is non-empty and carries a symbolic slot: concrete calls arrive
+/// already rewritten to plain instance names (or keep a purely concrete
+/// argument list whose composition names a builtin, like
+/// `vec4::<f32>(..)`), method-turbofish calls belong to the
+/// method-dependency machinery, and dependency-recorded call sites
+/// inside stamped instance chunks are resolved by that machinery (their
+/// substituted arguments compose the stamped instance name at render
+/// time). The only calls still carrying symbolic slots at resolution
+/// time are the same-module free-fn template calls the macro could
+/// neither key nor stamp: a const-param slot is a runtime-resolver-owned
+/// value.
 ///
 /// The callback receives the callee base name and the call's argument
 /// list and returns the instance fn name, whose ident replaces the
@@ -1684,7 +1744,7 @@ where
         Expr::FnCall { path, params } => {
             match path {
                 FnPath::Ident { name, generic_args } => {
-                    if !generic_args.is_empty() {
+                    if has_symbolic_slot(generic_args) {
                         let instance = resolve(name, generic_args)?;
                         // Rewrite in place through the path borrow: the
                         // instance name replaces the callee and every
@@ -1701,7 +1761,7 @@ where
                     method_args,
                     ..
                 } => {
-                    if !struct_args.is_empty() || !method_args.is_empty() {
+                    if has_symbolic_slot(struct_args) || has_symbolic_slot(method_args) {
                         return Err(format!(
                             "generic method call '{}::{}::<...>' cannot be resolved by the \
                              runtime resolver: method calls from generic entry points must be \
@@ -1733,6 +1793,7 @@ where
             resolve_free_fn_calls_in_expr(lhs, resolve)?;
             resolve_free_fn_calls_in_expr(index, resolve)?;
         }
+        Expr::FieldAccess { base, .. } => resolve_free_fn_calls_in_expr(base, resolve)?,
         Expr::Swizzle { lhs, params, .. } => {
             resolve_free_fn_calls_in_expr(lhs, resolve)?;
             if let Some(args) = params {
@@ -1745,7 +1806,27 @@ where
             resolve_free_fn_calls_in_expr(lhs, resolve)?;
             resolve_free_fn_calls_in_type(ty, resolve)?;
         }
-        Expr::Struct { fields, .. } => {
+        Expr::Struct {
+            name,
+            generic_args,
+            fields,
+        } => {
+            // A struct construction the macro deferred (a resolver-owned
+            // slot in its argument list) has no runtime stamping path:
+            // struct instances are folded into WGSL by macro-time
+            // monomorphization, and the renderer spells the name as
+            // written. Deferring one would render the un-specialized
+            // struct name, so the failure surfaces here at assembly,
+            // with the concrete struct named, instead of at WGSL
+            // validation.
+            if has_symbolic_slot(generic_args) {
+                return Err(format!(
+                    "generic struct construction '{}::<...>' cannot be resolved by the runtime \
+                     resolver: construct it with concrete arguments outside generic entry-point \
+                     bodies, or concretize the whole call chain at macro time",
+                    name
+                ));
+            }
             for field in fields.iter_mut() {
                 resolve_free_fn_calls_in_expr(&mut field.expr, resolve)?;
             }
@@ -1912,13 +1993,17 @@ fn ref_expr(e: &Expr, t: &HashSet<String>) -> Option<UnresolvedTemplateRef> {
                 FnPath::TypeMethod {
                     ty,
                     method,
-                    // TODO: aren't we missing method_args here?
                     struct_args,
+                    method_args,
                     ..
                 } if t.contains(ty.as_str()) => Some(UnresolvedTemplateRef {
                     template: ty.clone(),
                     member: Some(method.clone()),
-                    has_type_args: !struct_args.is_empty(),
+                    // Either segment's turbofish counts: the diagnostic
+                    // should tell the user the call already carried one
+                    // (a method-segment turbofish the runtime could not
+                    // map is the same unresolved shape).
+                    has_type_args: !struct_args.is_empty() || !method_args.is_empty(),
                 }),
                 _ => None,
             };

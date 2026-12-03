@@ -212,28 +212,27 @@ impl Source {
         for arg in args {
             match arg {
                 ir::GenericArg::Type(ty) => {
-                    let concrete = match ty {
-                        // A surviving type-param slot binds from the
-                        // instantiation's type substitution map; one with
-                        // no entry is loud here rather than a symbolic
-                        // name leaking into a generated instance name.
-                        ir::Type::TypeParam { name } => {
-                            let Some(concrete) = subst_types.get(name.as_str()) else {
-                                return Err(SourceError::UnresolvedTemplateCall {
-                                    source_name: self.name.to_string(),
-                                    message: format!(
-                                        "type-parameter slot '{name}' of the deferred call \\
-                                         '{name}::<...>' has no concrete substitution for this \\
-                                         instantiation"
-                                    ),
-                                });
-                            };
-                            concrete
-                        }
-                        other => other,
-                    };
-                    types.push(concrete.clone());
-                    mangled_types.push(ir::type_to_ident(concrete));
+                    // Slot binding is DEEP: a compound type argument
+                    // like `[T; D]` carries its slots nested in the
+                    // tree, and both kinds must bind or the stamped body
+                    // keeps a placeholder and the composed instance name
+                    // ignores the bound values. Unbound idents are NOT an
+                    // error: a WGSL-visible module constant spelled in an
+                    // array length renders as itself.
+                    let mut concrete = ty.clone();
+                    ir::substitute_type_deep(&mut concrete, subst_types, consts);
+                    if contains_type_param(&concrete) {
+                        return Err(SourceError::UnresolvedTemplateCall {
+                            source_name: self.name.to_string(),
+                            message: format!(
+                                "deferred call '{name}::<...>' carries an unbound type-parameter \
+                                 slot inside a type argument; every entry-point type parameter \
+                                 must be supplied by the instantiate call"
+                            ),
+                        });
+                    }
+                    mangled_types.push(ir::type_to_ident(&concrete));
+                    types.push(concrete);
                 }
                 ir::GenericArg::Const(ir::ConstArg::Value(value)) => {
                     values.push(*value);
@@ -618,4 +617,22 @@ fn collect_ir_instantiation<'a>(
 
     out.extend(items);
     Ok(())
+}
+
+/// Whether `ty` references an unresolved `ir::Type::TypeParam` anywhere
+/// in its tree: the loud leftover check the deferred-call resolver runs
+/// after binding a compound type argument.
+fn contains_type_param(ty: &ir::Type) -> bool {
+    match ty {
+        ir::Type::TypeParam { .. } => true,
+        ir::Type::Array { elem, .. }
+        | ir::Type::RuntimeArray { elem }
+        | ir::Type::Atomic { elem } => contains_type_param(elem),
+        ir::Type::Ptr { elem, .. } | ir::Type::Phantom { elem } => contains_type_param(elem),
+        ir::Type::AssocType { ty: inner, .. } => contains_type_param(inner),
+        ir::Type::Struct { generic_args, .. } => generic_args
+            .iter()
+            .any(|arg| matches!(arg, ir::GenericArg::Type(t) if contains_type_param(t))),
+        _ => false,
+    }
 }

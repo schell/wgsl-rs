@@ -2637,7 +2637,7 @@ impl ParseVisitorMut for RewriteNamesVisitor<'_> {
             ..
         } = ty
             && !generic_args.is_empty()
-            && !carries_const_param(generic_args)
+            && generic_args_concrete(generic_args)
             && self.struct_templates.contains_key(&ident.to_string())
         {
             let mangled = mangle_name(&ident.to_string(), generic_args)
@@ -2649,21 +2649,24 @@ impl ParseVisitorMut for RewriteNamesVisitor<'_> {
     }
 
     fn visit_expr(&mut self, expr: &mut Expr) -> Result<(), crate::parse::Error> {
-        // Resolver-owned calls carry a const-param argument: the runtime
-        // binds it from the entry point's consts map and composes the
-        // instance name from the resolved arguments, so this pass leaves
-        // the call untouched (a stamped body would already have the slot
-        // bound; only shipped entry-point bodies reach here symbolic).
+        // Deferred calls carry an arg list the macro cannot stamp: a
+        // const-param slot the runtime binds from the entry point's
+        // consts map, or (conservatively) any type argument referencing
+        // an identifier, which may name a const param. The runtime
+        // resolver composes the instance name from the resolved
+        // arguments, so this pass leaves deferred sites untouched (a
+        // stamped body would already have the slots bound; only shipped
+        // entry-point bodies reach here symbolic).
         let resolver_owned = match expr {
             Expr::FnCall { path, .. } => match &*path {
-                FnPath::Ident { generic_args, .. } => carries_const_param(generic_args),
+                FnPath::Ident { generic_args, .. } => !generic_args_concrete(generic_args),
                 FnPath::TypeMethod {
                     struct_args,
                     method_args,
                     ..
-                } => carries_const_param(struct_args) || carries_const_param(method_args),
+                } => !generic_args_concrete(struct_args) || !generic_args_concrete(method_args),
             },
-            Expr::Struct { generic_args, .. } => carries_const_param(generic_args),
+            Expr::Struct { generic_args, .. } => !generic_args_concrete(generic_args),
             _ => false,
         };
         match expr {
@@ -3709,15 +3712,50 @@ fn merge_generic_args(types: &[Type], consts: &[ConstValue]) -> Vec<GenericArg> 
         .collect()
 }
 
+/// Whether a type references any identifier expression anywhere in its
+/// tree — array lengths are the reachable carrier at parse level
+/// (`foo::<[u32; LEN]>`, `[u32; LEN / 2]`). Conservative at the macro
+/// layer: an identifier may name a plain module constant (legal in
+/// turbofish) or a const-param reference, and deciding which needs the
+/// caller's parameter context. Calls whose type arguments reference any
+/// identifier therefore defer to the runtime resolver, which binds from
+/// the instantiation's maps and leaves what it cannot bind spelled
+/// through (a WGSL-visible module constant renders as itself).
+fn type_references_ident(ty: &Type) -> bool {
+    match ty {
+        Type::Array { elem, len, .. } => {
+            expr_references_ident(len) || type_references_ident(elem.as_ref())
+        }
+        Type::Struct { generic_args, .. } => generic_args.iter().any(|arg| match arg {
+            GenericArg::Type(inner) => type_references_ident(inner),
+            GenericArg::Const { .. } => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Whether an expression references any identifier at all (the tree only
+/// reaches arithmetic over array lengths).
+fn expr_references_ident(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_) => true,
+        Expr::Binary { lhs, rhs, .. } => expr_references_ident(lhs) || expr_references_ident(rhs),
+        Expr::Paren { inner, .. } => expr_references_ident(inner),
+        Expr::Unary { expr, .. } => expr_references_ident(expr),
+        Expr::Cast { lhs, ty } => expr_references_ident(lhs) || type_references_ident(ty.as_ref()),
+        _ => false,
+    }
+}
+
 /// Whether every slot of a merged generic-argument list is concrete:
-/// type elements contain no `TypeParam` anywhere, and const elements are
-/// concrete values. A `ConstArg::Param` slot makes the whole list
-/// non-concrete: it is a placeholder the runtime binds from the entry
-/// point's consts map, so the macro can neither key it nor stamp an
-/// instance from it.
+/// type elements name no `TypeParam` and reference no identifier (the
+/// conservative const-param proxy), and const elements are concrete
+/// values. A `ConstArg::Param` slot makes the whole list non-concrete:
+/// it is a placeholder the runtime binds from the entry point's consts
+/// map, so the macro can neither key it nor stamp an instance from it.
 fn generic_args_concrete(args: &[GenericArg]) -> bool {
     args.iter().all(|arg| match arg {
-        GenericArg::Type(ty) => !contains_type_param(ty),
+        GenericArg::Type(ty) => !contains_type_param(ty) && !type_references_ident(ty),
         GenericArg::Const {
             arg: ConstArg::Value(_),
             ..

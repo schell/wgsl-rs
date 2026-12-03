@@ -1052,15 +1052,32 @@ fn write_fn_path(w: &mut Writer, p: &FnPath) {
             // passes through the macro crate, so this resolution must
             // live here (wgsl-rs#230).
             let ty = builtin_lookup::lookup_type_name(ty).unwrap_or(ty);
-            let mut components = vec![ty];
-            let subcomps = struct_args
-                .iter()
-                .map(generic_arg_to_ident)
-                .chain(std::iter::once(method.clone()))
-                .chain(method_args.iter().map(generic_arg_to_ident))
-                .collect::<Vec<_>>();
-            components.extend(subcomps.iter().map(|s| s.as_str()));
-            w.write(&mangle(&components));
+            // Nested composition, matching the macro-stamp shape exactly:
+            // the struct segment first folds into the self-type name
+            // (`mangle([ty, struct args…])`, the `mangle_name` shape), and
+            // the method instantiates over that self name
+            // (`mangle([mangled self, method, method args…])`, the
+            // `mangle_method_name` shape). A flat single-level composition
+            // (`mangle([ty, struct args…, method, …])`) would differ for
+            // any call whose struct segment is non-empty — the outer
+            // `mangle` re-escapes the folded self name's internal
+            // underscores — and the rewritten call could not target the
+            // generated method definition. With an empty struct segment
+            // both shapes are identical, which is every runtime-resolved
+            // and dependency-recorded call.
+            let self_name = if struct_args.is_empty() {
+                ty.to_string()
+            } else {
+                let mut comps = vec![ty.to_string()];
+                comps.extend(struct_args.iter().map(generic_arg_to_ident));
+                let strs: Vec<&str> = comps.iter().map(|s| s.as_str()).collect();
+                mangle(&strs)
+            };
+            let mut comps = vec![self_name];
+            comps.push(method.clone());
+            comps.extend(method_args.iter().map(generic_arg_to_ident));
+            let strs: Vec<&str> = comps.iter().map(|s| s.as_str()).collect();
+            w.write(&mangle(&strs));
         }
     }
 }

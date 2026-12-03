@@ -546,15 +546,8 @@ fn collect_ir_instantiation<'a>(
             };
             spec_args.push(arg);
         }
-        let (instance_name, chunk) = crate::instantiate_method_dep(
-            source,
-            mdep,
-            type_args,
-            const_args,
-            &spec_args,
-            seen,
-            emitted_names,
-        )?;
+        let (instance_name, chunk) =
+            crate::instantiate_method_dep(source, mdep, &spec_args, seen, emitted_names)?;
         if !chunk.is_empty() {
             out.extend(chunk);
         }

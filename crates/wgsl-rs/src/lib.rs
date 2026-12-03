@@ -325,7 +325,6 @@ pub enum MethodArgSlot {
     CallerConstParam(usize),
 }
 
-
 /// A request to instantiate a generic template with concrete types.
 #[derive(Debug)]
 pub struct TemplateInstantiation {
@@ -814,15 +813,8 @@ fn instantiate_template_into<'a>(
             };
             spec_args.push(arg);
         }
-        let (instance_name, chunk) = instantiate_method_dep(
-            source,
-            mdep,
-            type_args,
-            const_args,
-            &spec_args,
-            seen,
-            emitted_names,
-        )?;
+        let (instance_name, chunk) =
+            instantiate_method_dep(source, mdep, &spec_args, seen, emitted_names)?;
         if !chunk.is_empty() {
             let mut resolved_chunk = chunk;
             ir::deshadow_items(&mut resolved_chunk);
@@ -1137,8 +1129,6 @@ pub(crate) fn build_instance_items(
 pub(crate) fn instantiate_method_dep<'a>(
     source: &'a Source,
     dep: &'a MethodDependency,
-    enclosing_type_args: &[ir::Type],
-    enclosing_const_args: &[ir::ConstValue],
     spec_args: &[ir::GenericArg],
     seen: &mut HashSet<(u64, String, Vec<String>, Vec<String>)>,
     emitted_names: &mut EmittedNames,

@@ -58,10 +58,9 @@ pub fn substitute_consts_in_items(items: &mut [Item], consts: &HashMap<String, C
 }
 
 /// Deeply substitute a single type argument in place: [`Type::TypeParam`]
-/// slots from `subst` (the whole tree, exactly [`sub_type`]'s traversal)
-/// and const-param references — `Expr::Ident` in array lengths and
-/// `ConstArg::Param` slots — from `consts` (the [`sub_type_const`]
-/// traversal). This is the runtime resolver's per-argument binding for
+/// slots from `subst` over the whole tree, and const-param references —
+/// `Expr::Ident` in array lengths and `ConstArg::Param` slots — from
+/// `consts`. This is the runtime resolver's per-argument binding for
 /// compound type arguments like `[T; D]`, whose slots are nested rather
 /// than top-level.
 ///

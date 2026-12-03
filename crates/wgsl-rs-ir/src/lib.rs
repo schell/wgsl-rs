@@ -40,7 +40,7 @@ pub use substitute::{
     Rewrite, UnresolvedTemplateRef, const_value_to_ident, find_unresolved_template_refs,
     rename_items, resolve_free_fn_calls, rewrite_method_calls, substitute_consts,
     substitute_consts_in_items, substitute_items, substitute_type_deep, substitute_types,
-    type_to_ident, validate_binding_addresses,
+    type_has_unbound_slot, type_to_ident, validate_binding_addresses,
 };
 pub use suffix::{
     FnSig, TypeImports, fn_signatures, fn_signatures_in_items, suffix_items,

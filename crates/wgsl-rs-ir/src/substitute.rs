@@ -621,7 +621,31 @@ pub fn type_to_ident(t: &Type) -> String {
         }
         Type::RuntimeArray { elem } => mangle(&["array", &type_to_ident(elem)]),
         Type::Atomic { elem } => mangle(&["atomic", &type_to_ident(elem)]),
-        Type::Struct { name, .. } => name.clone(),
+        Type::Struct { name, generic_args } => {
+            if generic_args.is_empty() {
+                name.clone()
+            } else {
+                // The macro-side `mangle_type`'s struct composition:
+                // bucketed argument spelling (types first, then consts),
+                // folded under the struct name, so runtime-resolved and
+                // macro-stamped instances share one name for the same
+                // binding. `Wrapper<4>` and `Wrapper<8>` differ; ignoring
+                // the args would collapse them.
+                let mut comps = vec![name.clone()];
+                for arg in generic_args {
+                    if !matches!(arg, GenericArg::Type(_)) {
+                        comps.push(generic_arg_to_ident(arg));
+                    }
+                }
+                for arg in generic_args {
+                    if matches!(arg, GenericArg::Type(_)) {
+                        comps.push(generic_arg_to_ident(arg));
+                    }
+                }
+                let strs: Vec<&str> = comps.iter().map(|s| s.as_str()).collect();
+                mangle(&strs)
+            }
+        }
         Type::Ptr {
             address_space,
             elem,
@@ -1589,15 +1613,18 @@ fn rewrite_method_calls_in_if(i: &mut StmtIf, rewrites: &[Rewrite]) {
 // caller owns the per-call resolution (consts-map binding, template
 // lookup, instance stamping, dedup) and returns the instance fn name.
 
-/// Whether one generic-argument slot is a deferred placeholder: a
-/// `Type::TypeParam` the enclosing instantiation must bind from its type
-/// substitution, or a `ConstArg::Param` the entry point's consts map
-/// owns. Concrete slots (values, and types spelled with no unresolved
-/// parameter — builtin constructors like `vec4::<f32>(..)` keep theirs
-/// for rendering and suffixing) are not the resolver's to rewrite.
+/// Whether one generic-argument slot is a deferred placeholder. Deep: a
+/// `Type::TypeParam` anywhere in the type, a `ConstArg::Param` slot
+/// nested in struct arguments, or an identifier with the entry-point
+/// const-slot encoding (`{fn}_c{i}`) in an array length — the
+/// representations a resolver-owned argument can carry after parse
+/// (`[u32; D]` inside an entry body becomes an `Expr::Ident` length
+/// spelling the encoded slot). Concrete slots — builtin constructor
+/// arguments like `vec4::<f32>(..)`, module-constant lengths spelled
+/// through by name — are not the resolver's to rewrite.
 pub fn is_symbolic_generic_arg(arg: &GenericArg) -> bool {
     match arg {
-        GenericArg::Type(ty) => contains_type_param(ty),
+        GenericArg::Type(ty) => type_has_symbolic_slot(ty),
         GenericArg::Const(ConstArg::Param(_)) => true,
         GenericArg::Const(ConstArg::Value(_)) => false,
     }
@@ -1609,22 +1636,63 @@ fn has_symbolic_slot(args: &[GenericArg]) -> bool {
     args.iter().any(is_symbolic_generic_arg)
 }
 
-/// Whether `ty` references an unresolved [`Type::TypeParam`] anywhere in
-/// its tree.
-fn contains_type_param(ty: &Type) -> bool {
+/// Whether `ty` carries a deferred slot anywhere (see
+/// [`is_symbolic_generic_arg`]).
+pub fn type_has_symbolic_slot(ty: &Type) -> bool {
     match ty {
         Type::TypeParam { .. } => true,
-        Type::Array { elem, .. } | Type::RuntimeArray { elem } | Type::Atomic { elem } => {
-            contains_type_param(elem)
+        Type::Array { elem, len, .. } => {
+            type_has_symbolic_slot(elem)
+                || matches!(len, Expr::Ident(name) if is_encoded_const_name(name))
         }
-        Type::Ptr { elem, .. } | Type::Phantom { elem } => contains_type_param(elem),
-        Type::AssocType { ty: inner, .. } => contains_type_param(inner),
-        Type::Struct { generic_args, .. } => generic_args
-            .iter()
-            .any(|arg| matches!(arg, GenericArg::Type(t) if contains_type_param(t))),
+        Type::RuntimeArray { elem } | Type::Atomic { elem } => type_has_symbolic_slot(elem),
+        Type::Ptr { elem, .. } | Type::Phantom { elem } => type_has_symbolic_slot(elem),
+        Type::AssocType { ty: inner, .. } => type_has_symbolic_slot(inner),
+        Type::Struct { generic_args, .. } => generic_args.iter().any(|arg| match arg {
+            // A nested `ConstArg::Param` slot (`Grid<D>` inside a
+            // turbofish) is deferred exactly as a top-level one.
+            GenericArg::Const(ConstArg::Param(_)) => true,
+            GenericArg::Type(t) => type_has_symbolic_slot(t),
+            GenericArg::Const(ConstArg::Value(_)) => false,
+        }),
         _ => false,
     }
 }
+
+/// Whether `ty` still carries an unresolved TYPE-parameter or `Param`
+/// slot after binding: both must have been bound by the instantiation's
+/// maps before an instance name is composed, because their spellings
+/// cannot be emitted into WGSL. Unbound IDENT lengths are NOT
+/// unresolved — a WGSL-visible module constant spells its own name.
+pub fn type_has_unbound_slot(ty: &Type) -> bool {
+    match ty {
+        Type::TypeParam { .. } => true,
+        Type::Array { elem, .. } | Type::RuntimeArray { elem } | Type::Atomic { elem } => {
+            type_has_unbound_slot(elem)
+        }
+        Type::Ptr { elem, .. } | Type::Phantom { elem } => type_has_unbound_slot(elem),
+        Type::AssocType { ty: inner, .. } => type_has_unbound_slot(inner),
+        Type::Struct { generic_args, .. } => generic_args.iter().any(|arg| match arg {
+            GenericArg::Const(ConstArg::Param(_)) => true,
+            GenericArg::Type(t) => type_has_unbound_slot(t),
+            GenericArg::Const(ConstArg::Value(_)) => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Whether an identifier carries the encoded entry-point const-slot
+/// shape (`{fn}_c{i}`): a trailing digit run after `_c`, with at least
+/// one function-prefix character. The macro's encode/consts-map keying
+/// owns this namespace, so a module constant only false-positives if
+/// the user named it `*_c{digits}` — accepted risk mirroring the
+/// namespace design (the resolver stamps such a call with the constant
+/// spelled through).
+fn is_encoded_const_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    name.len() > trimmed.len() && trimmed.ends_with("_c") && trimmed.len() > 2
+}
+
 
 /// Rewrite surviving *deferred* generic `FnPath::Ident` call sites in
 /// `items` through `resolve`. A call site qualifies when its argument
@@ -1891,6 +1959,17 @@ where
             resolve_free_fn_calls_in_expr(&mut sw.selector, resolve)?;
             for arm in &mut sw.arms {
                 resolve_free_fn_calls_in_block(&mut arm.body, resolve)?;
+            }
+        }
+        Stmt::SlabCopy {
+            src,
+            src_offset,
+            dest,
+            dest_offset,
+            size,
+        } => {
+            for expr in [src, src_offset, dest, dest_offset, size] {
+                resolve_free_fn_calls_in_expr(expr, resolve)?;
             }
         }
         Stmt::Block(b) => resolve_free_fn_calls_in_block(b, resolve)?,

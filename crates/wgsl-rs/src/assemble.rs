@@ -221,7 +221,7 @@ impl Source {
                     // array length renders as itself.
                     let mut concrete = ty.clone();
                     ir::substitute_type_deep(&mut concrete, subst_types, consts);
-                    if contains_type_param(&concrete) {
+                    if ir::type_has_unbound_slot(&concrete) {
                         return Err(SourceError::UnresolvedTemplateCall {
                             source_name: self.name.to_string(),
                             message: format!(
@@ -244,8 +244,8 @@ impl Source {
                             source_name: self.name.to_string(),
                             message: format!(
                                 "const-param slot '{p}' of the deferred call '{name}::<...>' has \
-                                 no binding in this instantiation's consts; the entry point's \\
-                                 const parameters must all be supplied by the instantiate call"
+                                 no binding in this instantiation's consts; every entry-point \
+                                 const parameter must be supplied by the instantiate call"
                             ),
                         });
                     };
@@ -617,22 +617,4 @@ fn collect_ir_instantiation<'a>(
 
     out.extend(items);
     Ok(())
-}
-
-/// Whether `ty` references an unresolved `ir::Type::TypeParam` anywhere
-/// in its tree: the loud leftover check the deferred-call resolver runs
-/// after binding a compound type argument.
-fn contains_type_param(ty: &ir::Type) -> bool {
-    match ty {
-        ir::Type::TypeParam { .. } => true,
-        ir::Type::Array { elem, .. }
-        | ir::Type::RuntimeArray { elem }
-        | ir::Type::Atomic { elem } => contains_type_param(elem),
-        ir::Type::Ptr { elem, .. } | ir::Type::Phantom { elem } => contains_type_param(elem),
-        ir::Type::AssocType { ty: inner, .. } => contains_type_param(inner),
-        ir::Type::Struct { generic_args, .. } => generic_args
-            .iter()
-            .any(|arg| matches!(arg, ir::GenericArg::Type(t) if contains_type_param(t))),
-        _ => false,
-    }
 }

@@ -116,7 +116,7 @@ fn parse_meta_list_args(list: &syn::MetaList) -> Vec<String> {
     })
 }
 
-use crate::monomorphize::{contains_type_param, mangle_type};
+use crate::monomorphize::mangle_type;
 #[allow(unused_imports)]
 use crate::parse::util::in_progress;
 
@@ -1175,11 +1175,14 @@ impl GenericArg {
         }
     }
 
-    /// Returns true if the argument is a type parameter or const generic
-    /// parameter.
+    /// Returns true if the argument is deferred: a type parameter or
+    /// const-generic parameter — including one nested inside a type
+    /// argument (`Grid<D>` inside a turbofish, or `foo::<[u32; D]>`'s
+    /// ident length, whose identifier carries the encoded
+    /// entry-point const-slot shape after body renaming).
     pub fn is_symbolic(&self) -> bool {
         match self {
-            GenericArg::Type(ty) => contains_type_param(ty),
+            GenericArg::Type(ty) => ty.has_symbolic_slots(),
             GenericArg::Const {
                 arg: ir::ConstArg::Param(_),
                 ..
@@ -1535,7 +1538,62 @@ fn scan_for_builtin_const_usage(module: &mut ItemMod) -> bool {
     scan.used || scan.has_stmt_macro
 }
 
+/// Whether an identifier carries the encoded entry-point const-slot
+/// shape (`{fn}_c{i}`): a trailing digit run after `_c`, with at least
+/// one function-prefix character. The encode/consts-map keying owns
+/// this namespace (the same accepted-collision class as the
+/// `foo_true`/`clamp_n4` mangling edges), so a module constant only
+/// false-positives if the user named it `*_c{digits}`.
+fn is_encoded_const_name(name: &str) -> bool {
+    let trimmed = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    name.len() > trimmed.len() && trimmed.ends_with("_c") && trimmed.len() > 2
+}
+
+/// Whether an expression references any encoded const-slot identifier
+/// (array-length trees reach arithmetic over lengths).
+fn expr_has_encoded_ident(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(name) => is_encoded_const_name(&name.to_string()),
+        Expr::Binary { lhs, rhs, .. } => expr_has_encoded_ident(lhs) || expr_has_encoded_ident(rhs),
+        Expr::Paren { inner, .. } => expr_has_encoded_ident(inner),
+        Expr::Unary { expr, .. } => expr_has_encoded_ident(expr),
+        _ => false,
+    }
+}
+
 impl Type {
+    /// Whether the type carries a deferred slot anywhere: a
+    /// [`Type::TypeParam`], a `ConstArg::Param` nested in struct
+    /// turbofish, or an identifier with the encoded entry-point
+    /// const-slot shape (`{fn}_c{i}`) in an array length — the shapes a
+    /// resolver-owned turbofish argument presents after body renaming
+    /// (`[u32; D]` inside an entry body renders its length as the
+    /// encoded ident). A plain module-constant length (no encoded shape)
+    /// is NOT deferred: it is fully concrete at macro time.
+    pub fn has_symbolic_slots(&self) -> bool {
+        match self {
+            Type::TypeParam { .. } => true,
+            Type::Array { elem, len, .. } => {
+                elem.has_symbolic_slots()
+                    || match len.as_ref() {
+                        Expr::Ident(name) => is_encoded_const_name(&name.to_string()),
+                        Expr::Binary { lhs, rhs, .. } => {
+                            expr_has_encoded_ident(lhs) || expr_has_encoded_ident(rhs)
+                        }
+                        Expr::Paren { inner, .. } => expr_has_encoded_ident(inner),
+                        _ => false,
+                    }
+            }
+            Type::RuntimeArray { elem, .. } => elem.has_symbolic_slots(),
+            Type::Atomic { elem, .. } => elem.has_symbolic_slots(),
+            Type::Ptr { elem, .. } => elem.has_symbolic_slots(),
+            Type::Phantom { elem, .. } => elem.has_symbolic_slots(),
+            Type::AssocType { ty, .. } => ty.has_symbolic_slots(),
+            Type::Struct { generic_args, .. } => generic_args.iter().any(GenericArg::is_symbolic),
+            _ => false,
+        }
+    }
+
     /// Parse a `syn::Type` into a WGSL `Type`, using the given context to
     /// resolve type parameter names.
     pub fn parse(ty: &syn::Type, ctx: &ParseContext) -> Result<Self, Error> {

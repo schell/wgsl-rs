@@ -3712,50 +3712,17 @@ fn merge_generic_args(types: &[Type], consts: &[ConstValue]) -> Vec<GenericArg> 
         .collect()
 }
 
-/// Whether a type references any identifier expression anywhere in its
-/// tree — array lengths are the reachable carrier at parse level
-/// (`foo::<[u32; LEN]>`, `[u32; LEN / 2]`). Conservative at the macro
-/// layer: an identifier may name a plain module constant (legal in
-/// turbofish) or a const-param reference, and deciding which needs the
-/// caller's parameter context. Calls whose type arguments reference any
-/// identifier therefore defer to the runtime resolver, which binds from
-/// the instantiation's maps and leaves what it cannot bind spelled
-/// through (a WGSL-visible module constant renders as itself).
-fn type_references_ident(ty: &Type) -> bool {
-    match ty {
-        Type::Array { elem, len, .. } => {
-            expr_references_ident(len) || type_references_ident(elem.as_ref())
-        }
-        Type::Struct { generic_args, .. } => generic_args.iter().any(|arg| match arg {
-            GenericArg::Type(inner) => type_references_ident(inner),
-            GenericArg::Const { .. } => false,
-        }),
-        _ => false,
-    }
-}
-
-/// Whether an expression references any identifier at all (the tree only
-/// reaches arithmetic over array lengths).
-fn expr_references_ident(expr: &Expr) -> bool {
-    match expr {
-        Expr::Ident(_) => true,
-        Expr::Binary { lhs, rhs, .. } => expr_references_ident(lhs) || expr_references_ident(rhs),
-        Expr::Paren { inner, .. } => expr_references_ident(inner),
-        Expr::Unary { expr, .. } => expr_references_ident(expr),
-        Expr::Cast { lhs, ty } => expr_references_ident(lhs) || type_references_ident(ty.as_ref()),
-        _ => false,
-    }
-}
-
 /// Whether every slot of a merged generic-argument list is concrete:
-/// type elements name no `TypeParam` and reference no identifier (the
-/// conservative const-param proxy), and const elements are concrete
-/// values. A `ConstArg::Param` slot makes the whole list non-concrete:
-/// it is a placeholder the runtime binds from the entry point's consts
-/// map, so the macro can neither key it nor stamp an instance from it.
+/// type elements name no deferred slot anywhere (`TypeParam`, nested
+/// `ConstArg::Param`, or an ident with the encoded const-slot shape in
+/// an array length — see [`GenericArg::is_symbolic`]), and const
+/// elements are concrete values. A deferred slot makes the whole list
+/// non-concrete: it is a placeholder the runtime binds from the entry
+/// point's consts map, so the macro can neither key it nor stamp an
+/// instance from it.
 fn generic_args_concrete(args: &[GenericArg]) -> bool {
     args.iter().all(|arg| match arg {
-        GenericArg::Type(ty) => !contains_type_param(ty) && !type_references_ident(ty),
+        GenericArg::Type(ty) => !ty.has_symbolic_slots(),
         GenericArg::Const {
             arg: ConstArg::Value(_),
             ..

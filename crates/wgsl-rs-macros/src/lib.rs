@@ -1622,6 +1622,14 @@ fn collect_macro_names_from_stmt(stmt: &parse::Stmt, names: &mut Vec<String>) {
 pub fn wgsl(attr: TokenStream, token_stream: TokenStream) -> TokenStream {
     // Parse the input tokens into a syntax tree
     let input_mod = syn::parse_macro_input!(token_stream as syn::ItemMod);
+
+    // Run the new AST validator
+    let mut validator = wgsl_rs_ir::ast::ValidateSupportedSyntax::default();
+    validator.run(&input_mod);
+    if let Some(err) = validator.compile_errors() {
+        return err.into();
+    }
+
     match go_wgsl(attr, input_mod) {
         Ok(tokens) => tokens,
         Err(e) => match e {

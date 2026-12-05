@@ -120,7 +120,7 @@ mod eq_lowering {
 /// mask builtins, vector-preserving builtins, impl methods, or which are
 /// vulnerable to nested-module symbol shadowing, must all still infer as
 /// vector-typed and get the `all(...)` wrap.
-#[wgsl(skip_validation)]
+#[wgsl]
 mod infer_gaps {
     use wgsl_rs::std::*;
 
@@ -192,8 +192,11 @@ mod infer_gaps {
     }
 
     /// A nested module's `make` must not shadow the enclosing module's
-    /// `make` during inference (nested mods emit no WGSL, but their
-    /// symbols used to leak into the enclosing module's table).
+    /// `make` during inference. The shadow module is declared CPU-only
+    /// with `#[wgsl_ignore]`: bare nested mods are rejected by the syntax
+    /// gate (they never produced WGSL), and an ignored mod is never
+    /// parsed, so its symbols cannot leak into the enclosing module's
+    /// table at all.
     pub fn make() -> Vec2f {
         vec2f(0.0, 0.0)
     }
@@ -202,6 +205,7 @@ mod infer_gaps {
         make() == make()
     }
 
+    #[wgsl_ignore]
     mod inner {
         pub fn make() -> f32 {
             0.0

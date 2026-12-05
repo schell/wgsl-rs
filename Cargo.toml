@@ -36,7 +36,7 @@ reqwest = { version = "0.12", features = ["blocking"] }
 scraper = "0.22"
 quote = "1.0"
 snafu = "0.8.9"
-syn = { version = "2.0", features = ["full", "printing", "extra-traits", "visit-mut"] }
+syn = { version = "2.0", features = ["full", "printing", "extra-traits", "visit", "visit-mut", "fold"] }
 bytemuck = { version = "1", features = ["derive"] }
 wgpu = "30"
 winit = "0.30"

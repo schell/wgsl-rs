@@ -22,6 +22,8 @@
 //! args, impl method name mangling, builtin name translation, enum
 //! discriminant auto-increment) lives in the [`render`] module.
 
+pub mod ast;
+
 pub mod deshadow;
 pub mod mangle;
 pub mod render;

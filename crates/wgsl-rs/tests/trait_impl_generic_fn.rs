@@ -84,6 +84,7 @@ pub mod shader {
     /// of the slab. WGSL never sees this trait (bounds are stripped from
     /// WGSL and the trait definition itself passes through as a Rust-only
     /// item).
+    #[wgsl_ignore]
     pub trait SlabItem {
         fn slab_read(slab: &[u32], index: u32) -> Self;
         fn slab_write(slab: &mut [u32], index: u32, value: &Self);

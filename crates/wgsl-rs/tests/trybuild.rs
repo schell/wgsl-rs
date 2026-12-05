@@ -453,3 +453,9 @@ fn resource_pack_type_arg_count_is_rejected() {
     let t = trybuild::TestCases::new();
     t.compile_fail("tests/ui/fail/resource_pack_type_arg_count.rs");
 }
+
+#[test]
+fn nested_module_is_rejected() {
+    let t = trybuild::TestCases::new();
+    t.compile_fail("tests/ui/fail/nested_module_is_rejected.rs");
+}

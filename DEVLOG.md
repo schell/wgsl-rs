@@ -912,10 +912,8 @@ narrower shapes: `cmp_eq`/`cmp_ne` results (masks now infer as
 `vecN<bool>` of the operands' shape), vector-preserving builtins
 (`normalize`, `abs`, `min`, ... now return their first argument's type),
 and impl-method calls (`Type::method()` now infers via a
-`Type_method`-keyed table built from concrete struct impls). Nested
-modules are no longer folded into the enclosing module's symbol table —
-their names used to shadow the enclosing module's functions during
-inference. The binary-operator rendering now spaces its operator
+`Type_method`-keyed table built from concrete struct impls). The
+binary-operator rendering now spaces its operator
 (`(a == b)`) to match the ordinary Binary arm. One Copilot claim was
 verified false: clippy's `let_and_return` does not fire on the repro
 (annotated `let` bindings are exempt) and the CI clippy job uploads
@@ -2732,3 +2730,28 @@ method and type substitution now re-tokenize them and replace parameter
 identifiers with concrete spellings, so extensions like crabslab's
 `slab_read!(T, ..)` receive substituted args (which use the WGSL alias
 spelling, e.g. `vec4f`).
+
+### 2026-12-04: Bare nested modules are rejected; `#[wgsl_ignore]` is the CPU-only spelling
+
+**Problem.** A `mod` nested inside a `#[wgsl]` module never produced WGSL
+and its names were invisible to the WGSL world. The parser accepted them
+only incidentally (the item router funneled `syn::Item::Mod` through the
+generic `ItemMod` parser), and until PR #176 their symbols even leaked
+into the enclosing module's inference table, shadowing same-named root
+functions during vector `==` lowering. A user reading such a module would
+reasonably expect it to be represented on the GPU when it silently was
+not.
+
+**Decision.** The gate rejects any `mod` nested below the root of a
+`#[wgsl]` module at build time and points at the escape hatch: CPU-only
+scopes are declared `#[wgsl_ignore]`, which is honored before the check
+fires. The one repo-internal user, the `vector_equality` shadow fixture
+from #176, now carries the attribute. The shape it pins survives, more
+strongly than before: an ignored mod is never parsed, so its symbols
+cannot enter the enclosing module's tables at all.
+
+**Why explicit-only.** Every other CPU escape already requires the
+attribute (`#[wgsl_ignore]` on items and impl members). WGSL-invisible
+code that is not declared CPU-only is now uniformly loud, and the wire
+artifact (module source text) never needs a "strip nested mods"
+projection step.

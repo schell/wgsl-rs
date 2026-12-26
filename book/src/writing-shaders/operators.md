@@ -12,6 +12,49 @@ wgsl-rs transpiles Rust operators to their WGSL equivalents. Most have a 1:1 map
 | `a / b` | `a / b` | division |
 | `a % b` | `a % b` | remainder |
 
+## Integer Overflow
+
+On the GPU, WGSL integer `+`, `-` and `*` on `i32` and `u32` wrap modulo
+2<sup>32</sup>: `u32::MAX + 1` is `0`, and `i32::MAX + 1` is `i32::MIN`. The
+round-trip tests `vec_overflow_i32` and `vec_overflow_u32` check this against
+real GPUs.
+
+On the CPU, your shader code is plain Rust, so the usual Rust rules apply:
+
+- **Vectors wrap.** The wgsl-rs vector types (`Vec2i`, `Vec3u` and the rest)
+  use wrapping arithmetic internally, so they match the GPU in every build
+  profile.
+- **Scalars follow your build profile.** A debug build panics on `i32` or
+  `u32` overflow; a release build wraps. Scalars do not wrap on their own.
+
+If shared code relies on scalars wrapping, run its CPU-side tests in release
+mode, or set `overflow-checks = false` for the profile you test with:
+
+```toml
+[profile.test]
+overflow-checks = false
+```
+
+### Division
+
+`x / 0`, `x % 0`, `i32::MIN / -1` and `i32::MIN % -1` panic in Rust in every
+build profile. WGSL gives no useful result for them either, so guard the
+divisor in code that runs in both worlds:
+
+```rust
+pub fn safe_div(a: u32, b: u32) -> u32 {
+    // `select` evaluates both arguments, so divide by a divisor that is never 0.
+    let divisor = select(b, 1u32, b == 0u32);
+    select(a / divisor, 0u32, b == 0u32)
+}
+```
+
+### Numeric functions
+
+Method-call syntax is for swizzles only. Numeric operations are free
+functions, as in WGSL: write `abs(x)`, `min(a, b)`, `max(a, b)` and
+`select(f, t, cond)`, not `x.abs()` or `a.min(b)`.
+
 ## Comparison
 
 | Rust | WGSL |

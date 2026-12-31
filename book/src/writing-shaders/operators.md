@@ -37,9 +37,11 @@ overflow-checks = false
 
 ### Division
 
-`x / 0`, `x % 0`, `i32::MIN / -1` and `i32::MIN % -1` panic in Rust in every
-build profile. WGSL gives no useful result for them either, so guard the
-divisor in code that runs in both worlds:
+`x / 0` and `x % 0` panic on the CPU in every build profile, for scalars and
+vectors alike. `i32::MIN / -1` and `i32::MIN % -1` also panic for scalars;
+the wgsl-rs vector types wrap `/` like `+ - *` above, but `%` still panics.
+WGSL gives no useful result for any of these, so guard the divisor in code
+that runs in both worlds:
 
 ```rust
 pub fn safe_div(a: u32, b: u32) -> u32 {
